@@ -144,7 +144,7 @@ RUN git clone -q --depth 1 --branch v1.4.2 https://github.com/AOMediaCodec/libav
 ENV PKG_CONFIG_PATH=/opt/oracle-dec/lib/pkgconfig:/opt/oracle-dec/lib/x86_64-linux-gnu/pkgconfig
 COPY tests/parity/c/avif_dump.c /c/avif_dump.c
 RUN gcc -O2 -std=gnu99 -Wall -c -o /tmp/avif_dump.o /c/avif_dump.c $(pkg-config --cflags libavif) \
-    && gcc -o /usr/local/bin/avif-dump /tmp/avif_dump.o $(pkg-config --static --libs libavif)
+    && gcc -o /usr/local/bin/avif-dump /tmp/avif_dump.o $(pkg-config --static --libs libavif) -lm
 
 # The public corpus (tests/parity/corpus.toml: blobless sparse checkouts at pinned commits) in a
 # cache mount, so a build downloads it once. sharing=locked: two builds never download at once.
