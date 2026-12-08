@@ -98,7 +98,13 @@ impl<'a> Budget<'a> {
     pub(crate) fn arc_str(&self, src: &[u8]) -> Result<Arc<str>, Error> {
         let s = self.string(src)?;
         let n = s.capacity();
-        self.charge(s.len().saturating_add(ARC_HEADER))?;
+        // The Arc block is the header plus the bytes, padded to the alignment of usize.
+        let block = s.len().saturating_add(ARC_HEADER);
+        self.charge(
+            block
+                .checked_next_multiple_of(align_of::<usize>())
+                .unwrap_or(usize::MAX),
+        )?;
         let a = Arc::from(s);
         self.release(n);
         Ok(a)

@@ -55,7 +55,7 @@ pub(crate) trait Fetch {
     fn fetch(&mut self, extent: Extent, out: &mut Vec<u8>) -> Result<(), Error>;
 }
 
-/// What the file counts, for the corpus statistics.
+/// What the file counts, for the corpus statistics, and the memory the result keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
     /// Boxes visited.
@@ -140,7 +140,7 @@ pub struct Heif {
     pub mini: Option<Mini>,
     /// The file has a top-level `moov` box (not parsed in this version).
     pub has_moov: bool,
-    /// Box counts of the parse.
+    /// Box counts of the parse and the bytes the result keeps.
     pub stats: Stats,
     max_pixels: u64,
     /// The `max_alloc` of the parse: the budget of each [`Heif::image`] call.

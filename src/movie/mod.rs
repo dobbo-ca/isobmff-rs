@@ -42,7 +42,7 @@ pub struct Movie {
     /// boxes come last (they are parsed after `moov`). The first `ftyp`, the first `moov` and the
     /// `moof` boxes themselves are not listed (a second `moov` is).
     pub other_boxes: Vec<(FourCc, Extent)>,
-    /// Boxes visited and the deepest nesting.
+    /// Boxes visited, the deepest nesting and the bytes the result keeps.
     pub stats: Stats,
 }
 
