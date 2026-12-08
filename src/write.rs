@@ -491,20 +491,28 @@ fn check_size(width: u32, height: u32, limits: &Limits) -> Result<(), Error> {
     Ok(())
 }
 
-fn check_metadata(bytes: Option<&[u8]>, limits: &Limits) -> Result<(), Error> {
-    // The most the reader of `Heif::metadata` returns: the Exif item has a 4-byte prefix.
-    match bytes {
-        Some(b) if b.len().saturating_add(EXIF_OFFSET.len()) > limits.max_metadata_bytes => {
-            Err(Error::LimitExceeded(Limit::MetadataBytes))
-        }
-        _ => Ok(()),
+/// `prefix` is the number of bytes the item adds before `bytes` (4 for Exif): the reader of
+/// `Heif::metadata` charges the whole item to `max_metadata_bytes`.
+fn check_metadata(bytes: &[u8], prefix: usize, limits: &Limits) -> Result<(), Error> {
+    if bytes.len().saturating_add(prefix) > limits.max_metadata_bytes {
+        return Err(Error::LimitExceeded(Limit::MetadataBytes));
     }
+    Ok(())
+}
+
+/// An `iloc` extent of length 0 means "to the end of the file", so no item may be empty.
+fn check_data(data: &[u8]) -> Result<(), Error> {
+    if data.is_empty() {
+        return Err(Error::Malformed("item data"));
+    }
+    Ok(())
 }
 
 fn validate(image: &AvifImage<'_>, limits: &Limits) -> Result<(), Error> {
     check_size(image.width, image.height, limits)?;
     check_av1c(image.av1c)?;
     check_depth(image.depth)?;
+    check_data(image.data)?;
     if image.orientation.irot > 3 {
         return Err(Error::Malformed("irot"));
     }
@@ -512,9 +520,26 @@ fn validate(image: &AvifImage<'_>, limits: &Limits) -> Result<(), Error> {
         check_size(a.width, a.height, limits)?;
         check_av1c(a.av1c)?;
         check_depth(a.depth)?;
+        check_data(a.data)?;
+        // AVIF readers (libavif) refuse an alpha plane whose size or depth differs from the
+        // colour image.
+        if (a.width, a.height, a.depth) != (image.width, image.height, image.depth) {
+            return Err(Error::Malformed("alpha"));
+        }
     }
-    check_metadata(image.exif, limits)?;
-    check_metadata(image.xmp, limits)
+    if let Some(exif) = image.exif {
+        // Offset 0 is written, so the bytes must start at a TIFF header; libavif refuses the
+        // file otherwise.
+        if !(exif.starts_with(b"II*\0") || exif.starts_with(b"MM\0*")) || exif.len() < 8 {
+            return Err(Error::Malformed("Exif"));
+        }
+        check_metadata(exif, EXIF_OFFSET.len(), limits)?;
+    }
+    if let Some(xmp) = image.xmp {
+        check_data(xmp).map_err(|_| Error::Malformed("XMP"))?;
+        check_metadata(xmp, 0, limits)?;
+    }
+    Ok(())
 }
 
 /// Writes a still-image AVIF file: `ftyp` (`avif`, `mif1`, `miaf`), `meta` with one colour item
@@ -534,13 +559,14 @@ fn validate(image: &AvifImage<'_>, limits: &Limits) -> Result<(), Error> {
 ///
 /// The writer does not parse the AV1 bitstream. It checks only that `av1c` has at least 4 bytes
 /// and starts with `0x81` (marker 1, version 1), that the depths are 8, 10 or 12, that the sizes
-/// are at least 1 and within `max_pixels`, that `irot` is at most 3, and that Exif and XMP are
-/// within `max_metadata_bytes`.
+/// are at least 1 and within `max_pixels`, that no item data is empty, that the alpha plane has
+/// the size and depth of the colour image, that `irot` is at most 3, that Exif starts at a TIFF
+/// header (`II*\0` or `MM\0*`), and that Exif and XMP are within `max_metadata_bytes`.
 ///
 /// # Errors
 ///
 /// [`Error::Malformed`] for input that fails those checks (the text names the field: `"av1C"`,
-/// `"depth"`, `"ispe"`, `"irot"`); [`Error::LimitExceeded`] for `Pixels`, `MetadataBytes`, or
+/// `"depth"`, `"ispe"`, `"item data"`, `"alpha"`, `"irot"`, `"Exif"`, `"XMP"`); [`Error::LimitExceeded`] for `Pixels`, `MetadataBytes`, or
 /// `Alloc` when the working memory (the output, a copy of the properties and the `meta` box)
 /// is above `max_alloc`; [`Error::OutOfMemory`] when the allocator refuses; [`Error::Cancelled`]
 /// when the cancel flag is set (it is checked before the work and between items).

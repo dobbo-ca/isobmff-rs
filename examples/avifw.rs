@@ -20,8 +20,8 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use isobmff::{
-    AvifAlpha, AvifColour, AvifImage, Codec, CodecConfig, Colour, Heif, Image, ImageKind, Limits,
-    Nclx, Orientation, Transform, write_avif,
+    AvifAlpha, AvifColour, AvifImage, Codec, CodecConfig, Colour, Error, Heif, Image, ImageKind,
+    Limits, Nclx, Orientation, Transform, write_avif,
 };
 
 enum Outcome {
@@ -222,7 +222,14 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
         exif: meta.exif.as_deref(),
         xmp: meta.xmp.as_deref(),
     };
-    let out = write_avif(&image, &limits, &cancel).map_err(|e| format!("write_avif: {e}"))?;
+    // Input that a reader refuses anyway (alpha of another size or depth, Exif not at a TIFF
+    // header, an empty item) is skipped, not a writer failure.
+    let out = match write_avif(&image, &limits, &cancel) {
+        Err(Error::Malformed("alpha")) => return Ok(Outcome::Skip("alpha-size")),
+        Err(Error::Malformed("Exif")) => return Ok(Outcome::Skip("exif-header")),
+        Err(Error::Malformed("item data" | "XMP")) => return Ok(Outcome::Skip("empty-item")),
+        r => r.map_err(|e| format!("write_avif: {e}"))?,
+    };
     fs::write(output, out).map_err(|e| format!("write: {e}"))?;
     Ok(Outcome::Written)
 }

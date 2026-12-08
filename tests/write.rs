@@ -176,21 +176,72 @@ fn alpha_and_premultiplied() {
 }
 
 #[test]
-fn alpha_with_its_own_size_and_depth() {
+fn alpha_must_match_the_colour_image() {
+    let go = |a: AvifAlpha<'static>| {
+        write_avif(
+            &AvifImage {
+                alpha: Some(a),
+                ..base()
+            },
+            &Limits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap_err()
+    };
+    let a = alpha(false);
+    for bad in [
+        AvifAlpha { width: 32, ..a },
+        AvifAlpha { height: 24, ..a },
+        AvifAlpha { depth: 10, ..a },
+    ] {
+        assert_eq!(go(bad), Error::Malformed("alpha"));
+    }
+}
+
+#[test]
+fn empty_items_and_bad_exif_are_refused() {
+    let go = |image: &AvifImage<'_>| {
+        write_avif(image, &Limits::default(), &AtomicBool::new(false)).unwrap_err()
+    };
+    assert_eq!(
+        go(&AvifImage {
+            data: &[],
+            ..base()
+        }),
+        Error::Malformed("item data")
+    );
     let a = AvifAlpha {
-        width: 32,
-        height: 24,
-        depth: 10,
+        data: &[],
         ..alpha(false)
     };
-    let file = write(&AvifImage {
-        alpha: Some(a),
-        ..base()
-    });
-    let heif = parse(&file);
-    let a = heif.image(2).unwrap();
-    assert_eq!((a.width, a.height, a.pixi), (32, 24, Some(vec![10])));
-    assert_eq!(heif.primary_image().unwrap().width, 64);
+    assert_eq!(
+        go(&AvifImage {
+            alpha: Some(a),
+            ..base()
+        }),
+        Error::Malformed("item data")
+    );
+    assert_eq!(
+        go(&AvifImage {
+            xmp: Some(&[]),
+            ..base()
+        }),
+        Error::Malformed("XMP")
+    );
+    for exif in [
+        &b""[..],
+        b"MM\0*",
+        b"Exif\0\0MM\0*\0\0\0\x08",
+        b"\0\0\0\0\0\0\0\0",
+    ] {
+        assert_eq!(
+            go(&AvifImage {
+                exif: Some(exif),
+                ..base()
+            }),
+            Error::Malformed("Exif")
+        );
+    }
 }
 
 #[test]
@@ -401,7 +452,10 @@ fn everything_at_once() {
             irot: 3,
             imir: Some(Axis::LeftRight),
         },
-        alpha: Some(alpha(true)),
+        alpha: Some(AvifAlpha {
+            depth: 10,
+            ..alpha(true)
+        }),
         exif: Some(EXIF),
         xmp: Some(XMP),
         depth: 10,
@@ -445,7 +499,11 @@ fn everything_at_once() {
 fn larger_payloads_read_back_exactly() {
     let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
     let icc: Vec<u8> = (0..70_000u32).map(|i| (i % 13) as u8).collect();
-    let exif: Vec<u8> = (0..5_000u32).map(|i| (i % 7) as u8).collect();
+    let exif: Vec<u8> = EXIF
+        .iter()
+        .copied()
+        .chain((0..5_000u32).map(|i| (i % 7) as u8))
+        .collect();
     let file = write(&AvifImage {
         data: &data,
         colour: AvifColour {

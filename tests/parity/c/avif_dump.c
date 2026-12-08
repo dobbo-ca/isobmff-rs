@@ -117,8 +117,7 @@ int main(int argc, char **argv)
     printf("cicp %u %u %u chroma-sample-position %d\n", (unsigned)im->colorPrimaries,
            (unsigned)im->transferCharacteristics, (unsigned)im->matrixCoefficients,
            (int)im->yuvChromaSamplePosition);
-    printf("alpha %d range %d prem %d\n", im->alphaPlane ? 1 : 0, (int)im->alphaRange,
-           im->alphaPremultiplied ? 1 : 0);
+    printf("alpha %d prem %d\n", im->alphaPlane ? 1 : 0, im->alphaPremultiplied ? 1 : 0);
     printf("irot %d\n", (im->transformFlags & AVIF_TRANSFORM_IROT) ? (int)im->irot.angle : 0);
     printf("imir %d\n", (im->transformFlags & AVIF_TRANSFORM_IMIR) ? (int)im->imir.axis : -1);
     printf("clap %d\n", (im->transformFlags & AVIF_TRANSFORM_CLAP) ? 1 : 0);

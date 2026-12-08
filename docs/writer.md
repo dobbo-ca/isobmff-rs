@@ -38,9 +38,13 @@ a `colr` box, with the ICC profile as a file extent).
   the sequence header, as AVIF requires.
 - **The writer checks only**: `av1c` has at least 4 bytes and its first byte is `0x81` (marker 1,
   version 1); `depth` is 8, 10 or 12 (colour and alpha); `width` and `height` are at least 1 and
-  `width * height` is at most `max_pixels`; `irot` is at most 3; Exif and XMP (with the 4-byte
-  prefix) are at most `max_metadata_bytes`, so the file reads back with the same limits. Bad input
-  is `Error::Malformed` with the field name (`"av1C"`, `"depth"`, `"ispe"`, `"irot"`), or
+  `width * height` is at most `max_pixels`; no item data is empty (an `iloc` extent length of 0
+  means "to the end of the file"); the alpha plane has the width, height and depth of the colour
+  image (libavif refuses another); `irot` is at most 3; Exif starts at a TIFF header (`II*\0` or
+  `MM\0*`), since the writer puts offset 0 before it; Exif (with its 4-byte prefix) and XMP are at
+  most `max_metadata_bytes`, so the file reads back with the same limits. Bad input is
+  `Error::Malformed` with the field name (`"av1C"`, `"depth"`, `"ispe"`, `"item data"`, `"alpha"`,
+  `"irot"`, `"Exif"`, `"XMP"`), or
   `Error::LimitExceeded`. `pixi` is written from `depth` and `monochrome`; they are not compared
   with the `av1C` or the bitstream.
 
