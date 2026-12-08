@@ -59,6 +59,17 @@ peak is the planes of two consecutive steps; mirrors and rotation by 180 work in
 nothing. The planes the caller passes in are not charged. `max_pixels` is checked against the output
 size and the input size before any work; the plane list of each new step is charged too. The cancel flag is checked between steps and at least every 64 rows.
 
+## AVIF writer
+
+`write_avif` (docs/writer.md) charges to `max_alloc`, before they are allocated: the caller's `av1C`
+and ICC bytes twice (the property boxes, then the `meta` box), the fixed part of `meta` (2048 bytes,
+more than it ever uses), and the output `Vec`, whose capacity is the whole file. The input slices
+are not charged. So `max_alloc` must be above the file size plus about twice the ICC profile and
+`av1C` bytes plus 2 KiB. `max_pixels` is checked against `width * height` of the colour and the
+alpha item, and `max_metadata_bytes` against the Exif (with its 4-byte prefix) and XMP bytes, so a
+file the writer writes reads back with the same `Limits`. The cancel flag is checked at the start,
+after the plan and before each item is copied.
+
 ## Compared with libheif
 
 libheif's per-box caps (100 children per box, 32 extents per item, 1000 references per iref box)

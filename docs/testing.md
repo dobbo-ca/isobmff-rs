@@ -14,6 +14,8 @@ All builds and tests run in CI (nothing runs on the owner's Mac).
 | `tests/parity` | libheif and libavif against `examples/oracle.rs` on the corpus (docs/parity.md) |
 | `src/mini.rs`, `tests/mini.rs` | the `mini` box: bit reader, a header decoded by hand, every flag, chunk order, orientations, gain map, errors, limits, `read` equal to `parse`, damaged files, the fuzz seeds |
 | `src/transform.rs`, `tests/transform.rs` | `apply_transforms`: every rotation and mirror on 8 and 16-bit planes of every chroma format and odd and even sizes against a per-sample reference, rotate x4 and mirror x2 identity, clap offsets and the chroma rule, 4:2:2 rotation, alpha, bad layouts, limits, cancel, `transformed_size` on random lists, the `max_alloc` peak to the byte |
+| `src/write.rs`, `tests/write.rs` | `write_avif`: plain 8-bit, 10-bit and 12-bit, monochrome, alpha with and without `prem`, `nclx` and ICC, every `irot` and `imir` (and none), Exif and XMP read back through `Heif::metadata` byte for byte, shared properties, item data extents, large payloads, bad input (`av1C`, depth, size, `irot`, an empty item, an alpha plane of another size or depth, Exif not at a TIFF header, empty XMP) without panics, `max_alloc`, `max_pixels`, `max_metadata_bytes` (Exif with its 4-byte prefix, XMP as it is, at the exact bound), cancel |
+| `tests/parity/rewrap.sh`, `examples/avifw.rs` | the AVIF writer against libavif with dav1d on the libavif test data (docs/parity.md, "AVIF writer") |
 | `tests/fuzz` | fourteen cargo-fuzz targets (docs/fuzzing.md) |
 
 Parity gates (`tests/parity/run.sh full`): corpus `diff -r` with `known-differences.tsv`; mutated

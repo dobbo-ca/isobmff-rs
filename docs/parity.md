@@ -339,6 +339,27 @@ Planes are Y, then Cb and Cr unless the chroma is 400, then an alpha plane if th
 
 The `unci` encoding follows what libheif v1.23.7 reads: 8 and 16 bits fill their bytes (16 bits big-endian), 10 and 12 bits sit in big-endian 16-bit containers (`component_align_size` 2), chroma planes of 4:2:2 and 4:2:0 are stored with `floor(w/2)` columns and `floor(h/2)` rows for 4:2:0, so for an odd size libheif leaves the last chroma column or row zero; both sides start from the same raw planes, so it does not matter for the gate.
 
+## AVIF writer (tests/parity/rewrap.sh)
+
+Oracle for `isobmff::write_avif` (`src/write.rs`, docs/writer.md): libavif v1.4.2 at the same commit as above, built a third time in its own prefix (`c-oracle-dec` in `.github/ci/Dockerfile`) with dav1d from Debian bookworm, and a small C tool on top of it, `avif-dump` (`tests/parity/c/avif_dump.c`). The no-codec libavif of the other gates is unchanged. It runs in the `parity` job of ci.yml as a third build (target `rewrap-report`, artifact `parity-rewrap`); like the other gates it does not run on pull requests.
+
+**What it does.** For every `*.avif` of the libavif test data (the `libavif` source of corpus.toml):
+
+1. `avifw <in> <out>` (`examples/avifw.rs`) parses the file with `isobmff::parse`, takes the primary item (its `av1C` payload, item data, `ispe`, bit depth and chroma format from the `av1C`, the first `nclx` and the first ICC `colr`, `irot` and `imir`), its alpha item (`auxl` with an alpha `auxC`, `prem`) and the Exif and XMP bytes of `Heif::metadata`, and writes them again with `write_avif`. Files that the writer does not represent exit with status 10 and a reason, and are counted: `grid`, `overlay`, `sequence` (`moov`), `mini`, `clap`, `gain-map`, `depth-map`, `layered` (`a1op`, `lsel`, `a1lx`), `pasp`, `multiple-aux` and `other-aux` (an auxiliary image that is not the one alpha plane), `alpha-transforms` (the alpha item has transforms other than the colour item), `transform-order` (`imir` before `irot`, or a repeated one), `multiple-metadata`, `multi-target-ref` (an `auxl` or `cdsc` reference to more than one item, which libavif drops), `alpha-no-ispe`, `not-av1`, `unparsable`, and a few others for a damaged file (`no-ispe`, `no-primary`, `item-data`, `icc-range`, `av1c-range`, `alpha-image`, `metadata`), and input that the writer refuses because a reader refuses it too (`alpha-size`: an alpha plane of another size or depth; `exif-header`: Exif that does not start at a TIFF header; `empty-item`). Thumbnails (`thmb`) are not written: a decoder does not see them.
+2. `avif-dump` decodes the original and the rewrap with libavif and dav1d (`strictFlags` off, one thread) and prints what a reader gets: size, depth, chroma format, range, the CICP code points, chroma sample position, alpha presence and `prem`, `irot`, `imir`, `clap`, then the bytes of the Y, U, V and alpha planes and of the ICC profile, Exif and XMP. The two outputs must be byte-equal. A file that libavif cannot decode is counted ("original not decodable") and not compared; a rewrap that libavif cannot decode is a failure.
+3. `avif-oracle` (the no-codec libavif of `c-oracle`) must load every rewrap (first line of `avif.txt` is `ok`), and `heif-oracle` (libheif) must load the first `REWRAP_HEIF_FILES` (default 25) of them (first line of `graph.txt` is `ok`). The libheif build of `c-oracle` has no codec, so it checks the graph, not pixels.
+
+**Transforms are compared as properties.** libavif does not apply `irot`, `imir` or `clap` when it decodes: it exposes them on the image. `avif-dump` therefore prints them, and "decoded outputs equal" includes `irot` and `imir` equal. `irot` prints 0 for no `irot` box and for one of angle 0, and `imir` prints -1 for no box, because the writer writes no box for `irot` 0.
+
+**Gate 7** (`rewrap.diff` must be empty):
+
+- `avifw` exits 0 or 10 on every file.
+- The rewrap decodes, and the dump of the rewrap equals the dump of the original, except for files listed in `tests/parity/rewrap-known-differences.tsv` (file, reason). A line there is not diffed; it fails the gate as stale when the file is now equal. A property that cannot be compared (for example a reader that applies a transform differently) goes there with its reason, not into a weaker check.
+- `avif-oracle` and `heif-oracle` load the rewraps.
+- Coverage: at least `REWRAP_MIN_EQUAL` (default 17, the count of the first full run) files compared and equal, so a decoder that does not work fails the gate.
+
+`summary.md` gives the counts: files, skipped (with the reasons), rewrapped, not decodable, equal, different but known, loaded by libavif and by libheif.
+
 ## Corpus statistics
 
 `oracle stats <in-dir> <out.tsv>` writes one line per file: name, boxes, max depth, items,

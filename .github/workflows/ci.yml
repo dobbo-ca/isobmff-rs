@@ -104,6 +104,30 @@ jobs:
           if-no-files-found: ignore
       - if: always()
         run: exit "$(cat transform-out/status)"
+      # The AVIF writer oracle (tests/parity/rewrap.sh): libavif with dav1d decodes the files of
+      # the libavif test data and their rewraps by isobmff::write_avif to the same bytes. Its own
+      # report, its own artifact, the same job.
+      - if: always()
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: rewrap-report
+          build-args: CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
+          push: false
+          outputs: type=local,dest=rewrap-out
+          cache-from: type=gha,scope=isobmff-rs-rewrap
+          cache-to: type=gha,mode=max,scope=isobmff-rs-rewrap
+      - if: always()
+        run: '[ ! -f rewrap-out/summary.md ] || cat rewrap-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: parity-rewrap
+          path: rewrap-out
+          if-no-files-found: ignore
+      - if: always()
+        run: exit "$(cat rewrap-out/status)"
 
   # The x86_64 reference trees of the oracle on the libheif and libavif test data, for parity-arm64.
   parity-ref:

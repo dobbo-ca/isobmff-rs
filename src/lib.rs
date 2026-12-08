@@ -100,6 +100,42 @@
 //! # Ok::<(), isobmff::Error>(())
 //! ```
 //!
+//! # Writing AVIF
+//!
+//! [`write_avif`] wraps AV1 coded data that an encoder made (the `av1C` payload and the OBUs of
+//! one frame) in a still-image `.avif` file: one colour item, an optional alpha item, and Exif
+//! and XMP items when the caller passes them. It writes nothing the caller did not give, and it
+//! does not parse the AV1 bitstream. The output is charged to `max_alloc` and parses with
+//! [`parse`]. See `docs/writer.md`.
+//!
+//! ```
+//! use std::sync::atomic::AtomicBool;
+//! use isobmff::{AvifColour, AvifImage, ImageKind, Limits, Orientation, write_avif};
+//!
+//! let limits = Limits::default();
+//! let cancel = AtomicBool::new(false);
+//! let image = AvifImage {
+//!     width: 64,
+//!     height: 48,
+//!     av1c: &[0x81, 0x00, 0x0c, 0x00],
+//!     data: &[0x12, 0x00, 0x0a, 0x00],
+//!     depth: 8,
+//!     monochrome: false,
+//!     colour: AvifColour::default(),
+//!     orientation: Orientation::NONE,
+//!     alpha: None,
+//!     exif: None,
+//!     xmp: None,
+//! };
+//! let file = write_avif(&image, &limits, &cancel)?;
+//! let heif = isobmff::parse(&file, &limits, &cancel)?;
+//! let primary = heif.primary_image()?;
+//! assert_eq!((primary.width, primary.height), (64, 48));
+//! assert!(matches!(primary.kind, ImageKind::Coded { .. }));
+//! assert_eq!(&heif.item_bytes(&file, primary.id, &limits, &cancel)?[..], &[0x12, 0x00, 0x0a, 0x00]);
+//! # Ok::<(), isobmff::Error>(())
+//! ```
+//!
 //! # Resource limits
 //!
 //! `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie` and the sample walks of
@@ -155,6 +191,7 @@ mod mini;
 mod movie;
 mod props;
 pub mod transform;
+mod write;
 
 pub use boxes::Extent;
 pub use derived::{Fraction, GainMapChannel, GainMapMetadata, Grid, Overlay, OverlayInput};
@@ -174,6 +211,7 @@ pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, R
 pub use transform::{
     Chroma, Plane, Planes, Samples as PlaneSamples, apply_transforms, transformed_size,
 };
+pub use write::{AvifAlpha, AvifColour, AvifImage, Nclx, Orientation, write_avif};
 
 use boxes::{BoxHeader, Boxes, Ctx, Src, decode_header};
 use budget::Budget;
