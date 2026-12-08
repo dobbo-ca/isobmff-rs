@@ -126,6 +126,26 @@ COPY tests/parity/c/transform_oracle.c /c/transform_oracle.c
 RUN gcc -O2 -std=gnu99 -Wall -c -o /tmp/transform_oracle.o /c/transform_oracle.c $(pkg-config --cflags libheif) \
     && g++ -o /usr/local/bin/heif-transform-oracle /tmp/transform_oracle.o -static-libstdc++ -static-libgcc $(pkg-config --static --libs libheif)
 
+# libavif v1.4.2 again (same commit), for the AVIF writer oracle only: with the AV1 decoder dav1d from
+# Debian bookworm, in its own prefix /opt/oracle-dec, and the tool avif-dump (tests/parity/c/avif_dump.c)
+# that decodes a file and prints what a reader gets. The no-codec libavif of `c-oracle` is not
+# changed. Only avif_dump.c is copied (a change to the other .c files does not rebuild this stage).
+FROM debian:bookworm AS c-oracle-dec
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates pkg-config libdav1d-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone -q --depth 1 --branch v1.4.2 https://github.com/AOMediaCodec/libavif /src/libavif \
+    && test "$(git -C /src/libavif rev-parse HEAD)" = c5240fc79fe5c2407e10afd35f5505ef6333ea49 \
+    && cmake -S /src/libavif -B /b/avif -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/oracle-dec -DBUILD_SHARED_LIBS=OFF \
+       -DAVIF_CODEC_DAV1D=SYSTEM -DAVIF_CODEC_AOM=OFF -DAVIF_CODEC_LIBGAV1=OFF -DAVIF_CODEC_RAV1E=OFF -DAVIF_CODEC_SVT=OFF \
+       -DAVIF_CODEC_AVM=OFF -DAVIF_LIBYUV=OFF -DAVIF_LIBSHARPYUV=OFF -DAVIF_LIBXML2=OFF \
+       -DAVIF_BUILD_APPS=OFF -DAVIF_BUILD_TESTS=OFF \
+    && cmake --build /b/avif -j"$(nproc)" && cmake --install /b/avif \
+    && rm -rf /src/libavif /b/avif
+ENV PKG_CONFIG_PATH=/opt/oracle-dec/lib/pkgconfig:/opt/oracle-dec/lib/x86_64-linux-gnu/pkgconfig
+COPY tests/parity/c/avif_dump.c /c/avif_dump.c
+RUN gcc -O2 -std=gnu99 -Wall -c -o /tmp/avif_dump.o /c/avif_dump.c $(pkg-config --cflags libavif) \
+    && gcc -o /usr/local/bin/avif-dump /tmp/avif_dump.o $(pkg-config --static --libs libavif)
+
 # The public corpus (tests/parity/corpus.toml: blobless sparse checkouts at pinned commits) in a
 # cache mount, so a build downloads it once. sharing=locked: two builds never download at once.
 # Only the list of the source variants of this corpus.toml (fetch.sh: v/<key>/<name>, written once,
@@ -211,6 +231,33 @@ RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
 
 FROM scratch AS transform-report
 COPY --from=transform /report /
+
+# AVIF writer oracle (tests/parity/rewrap.sh): the AVIF files of the libavif test data are rewritten
+# with isobmff::write_avif (examples/avifw.rs) and libavif with dav1d must decode the original and the
+# rewrap to the same bytes. Same layout as the transform stage: the stage never fails on a diff, the
+# report (summary.md, rewrap.diff, status) is the build output (target rewrap-report), and the
+# workflow fails on `status`. libdav1d6 is for an avif-dump that linked the shared library.
+FROM toolchain AS rewrap-tools
+RUN apt-get update && apt-get install -y --no-install-recommends libdav1d6 \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM rewrap-tools AS rewrap-src
+ENV CARGO_NET_OFFLINE=true
+COPY . .
+
+FROM rewrap-src AS rewrap
+COPY --from=c-oracle-dec /usr/local/bin/avif-dump /usr/local/bin/avif-dump
+COPY --from=c-oracle /usr/local/bin/avif-oracle /usr/local/bin/avif-oracle
+COPY --from=c-oracle /usr/local/bin/heif-oracle /usr/local/bin/heif-oracle
+COPY --from=data /data.list /data.list
+RUN --mount=type=cache,id=isobmff-rs-target-parity,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --example avifw && cp target/release/examples/avifw /usr/local/bin/avifw
+RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+    mkdir -p /report && { sh tests/parity/rewrap.sh /report; echo $? > /report/status; }
+
+FROM scratch AS rewrap-report
+COPY --from=rewrap /report /
 
 # The x86_64 reference trees as a build output (job parity-ref uploads them for parity-arm64).
 FROM scratch AS x86-ref-out

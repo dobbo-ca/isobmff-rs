@@ -34,6 +34,21 @@ let meta = heif.metadata(&file, image.id, &limits, &cancel)?; // meta.exif (TIFF
 // MP4/MOV keyframes (parse_movie, Track::sync_samples): docs/design.md, "MP4/MOV tracks"
 ```
 
+## Writing AVIF
+
+`write_avif` wraps AV1 coded data from an encoder (the `av1C` payload and the OBUs of one frame) in a still-image `.avif`: a colour item, an optional alpha item (`auxl`, `prem`), Exif and XMP items only when you pass them, `colr`, `irot` and `imir`. It adds no metadata of its own and does not look inside the bitstream. The output is charged to `max_alloc`. Contract, layout and what is not written: [docs/writer.md](docs/writer.md).
+
+```rust
+use isobmff::{AvifColour, AvifImage, Orientation, write_avif};
+
+let image = AvifImage {
+    width: 4000, height: 3000, av1c: &av1c, data: &obus, depth: 8, monochrome: false,
+    colour: AvifColour::default(), orientation: Orientation::NONE,
+    alpha: None, exif: None, xmp: None,
+};
+let file = write_avif(&image, &limits, &cancel)?;
+```
+
 ## Resource limits
 
 `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track` and `apply_transforms` take `&Limits` and a cancel flag (`&AtomicBool`); there is no unlimited entry point. Each limit returns `Error::LimitExceeded(Limit::...)`; no thread is ever spawned; the cancel flag makes a call return `Error::Cancelled`. Details: [docs/limits.md](docs/limits.md).
@@ -57,4 +72,4 @@ let meta = heif.metadata(&file, image.id, &limits, &cancel)?; // meta.exif (TIFF
 ## Docs
 [design](docs/design.md), [parity](docs/parity.md), [limits](docs/limits.md), [threading](docs/threading.md), [safety](docs/safety.md),
 [fuzzing](docs/fuzzing.md), [benchmarks](docs/benchmarks.md), [dependencies](docs/dependencies.md), [testing](docs/testing.md),
-[gain maps](docs/gainmap.md), [corpus](docs/corpus.md), [transforms](docs/transforms.md).
+[gain maps](docs/gainmap.md), [corpus](docs/corpus.md), [transforms](docs/transforms.md), [AVIF writer](docs/writer.md).
