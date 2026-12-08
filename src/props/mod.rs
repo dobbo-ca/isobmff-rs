@@ -6,7 +6,7 @@ mod image;
 use std::sync::Arc;
 
 use crate::boxes::{BoxHeader, Ctx};
-use crate::budget::Budget;
+use crate::budget::{ARC_HEADER, Budget};
 use crate::{Error, Extent, FourCc};
 
 pub use config::{Av1c, Hvcc, NalArray};
@@ -111,6 +111,7 @@ pub(crate) fn parse_value(
     base: u64,
     budget: &Budget<'_>,
 ) -> Result<PropValue, Error> {
+    let before = budget.used();
     let r = match &kind.0 {
         b"ispe" => image::ispe(bytes, base),
         b"pixi" => image::pixi(bytes, base, budget),
@@ -125,7 +126,7 @@ pub(crate) fn parse_value(
         b"a1op" => image::a1op(bytes, base),
         b"a1lx" => image::a1lx(bytes, base),
         b"hvcC" => budget
-            .charge(size_of::<Hvcc>())
+            .charge(size_of::<Hvcc>().saturating_add(ARC_HEADER))
             .and_then(|()| parse_hvcc(bytes, base, budget))
             .map(|h| PropValue::Hvcc(Arc::new(h))),
         b"av1C" => parse_av1c(bytes, base).map(PropValue::Av1c),
@@ -133,7 +134,11 @@ pub(crate) fn parse_value(
         _ => Ok(PropValue::Unknown),
     };
     match r {
-        Err(Error::Malformed(_) | Error::Truncated) => Ok(PropValue::Invalid),
+        // What the parse charged before it failed is not kept.
+        Err(Error::Malformed(_) | Error::Truncated) => {
+            budget.release(budget.used().saturating_sub(before));
+            Ok(PropValue::Invalid)
+        }
         other => other,
     }
 }

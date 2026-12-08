@@ -175,9 +175,37 @@ fn bound(over: &mut Vec<String>, what: &str, used: usize) {
     }
 }
 
+/// Room for what the counter sees besides the result: the other threads of the test harness.
+const SLACK: usize = 8 << 10;
+
+/// The heap the result of `parse` keeps must not exceed `stats.alloc`, the charge of the result.
+fn kept(over: &mut Vec<String>, what: &str, file: &[u8]) {
+    let before = NOW.load(Ordering::Relaxed);
+    let heif = parse(file);
+    let held = NOW.load(Ordering::Relaxed).saturating_sub(before);
+    if held > heif.stats.alloc + SLACK {
+        over.push(format!(
+            "{what}: keeps {held} bytes, charged {}",
+            heif.stats.alloc
+        ));
+    }
+}
+
 #[test]
 fn id_lists_are_bounded_by_the_items_not_the_references() {
     let mut over = Vec::new();
+
+    // What a parse keeps is what it charged (`Stats::alloc`), plus the slack.
+    for (what, file) in [
+        ("single", single()),
+        ("grid", grid_spec().build()),
+        ("overlay", overlay()),
+        ("thmb x 200 000", many_links(b"thmb", b"hvc1")),
+        ("tmaps and groups", tmaps_and_groups()),
+        ("overlay of 65 536 inputs", overlay_dimg()),
+    ] {
+        kept(&mut over, what, &file);
+    }
 
     let file = grid_dimg();
     let heif = parse(&file);

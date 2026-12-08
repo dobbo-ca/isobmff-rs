@@ -11,7 +11,8 @@ pub struct Limits {
     /// `Track::sync_samples`, metadata copies) is charged before it is allocated. More is
     /// [`Error::LimitExceeded`](crate::Error::LimitExceeded)`(`[`Limit::Alloc`](crate::Limit::Alloc)`)`.
     /// [`Heif::image`](crate::Heif::image) takes no `Limits`: it charges the id lists of the
-    /// image to the `max_alloc` of the parse that made the `Heif`.
+    /// image to the `max_alloc` of the parse that made the `Heif`. [`Stats::alloc`](crate::Stats::alloc)
+    /// is what the result of a call keeps of this charge.
     pub max_alloc: usize,
     /// The most OS threads one call uses (default `std::thread::available_parallelism()`). This
     /// crate never spawns a thread: every call runs on the calling thread, for every value. The

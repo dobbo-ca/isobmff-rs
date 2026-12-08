@@ -30,6 +30,33 @@ before they happen (`Budget::vec`).
   at about 200 bytes each is about 13 MiB.
 - `max_pixels` equals libheif's default: 32768 x 32768.
 
+## What a result keeps: `Stats::alloc`
+
+`Heif::stats.alloc` and `Movie::stats.alloc` are the bytes still charged to `max_alloc` when
+`parse`, `read`, `parse_movie` or `read_movie` returned. A temporary buffer is given back
+(`Budget::release`) before that, so the figure is what the result keeps: a caller that holds the
+result under its own memory budget charges `stats.alloc` for it.
+
+- It counts the buffers whose size comes from the input, by their size in memory: `count x
+  size_of::<T>()` for a Vec (so an empty `hvcC` NAL array costs the 32 bytes of its `NalArray`, not
+  its 3 bytes in the file), the length of a string, and for an `Arc` the two counters in front of
+  the value. That covers the `ftyp` brands, items (with names, content types and URI types),
+  extents, associations, properties (payload copies, `hvcC` arrays, `rref` types), references,
+  groups, `other_boxes` and `iprp_other`, the derived payloads (`iovl` inputs), the four lookup
+  indexes of `Heif`, and for a movie the tracks, sample entries, edit lists, tables, `dref` flags
+  and fragment runs.
+- A Vec that grows by doubling (`other_boxes`, tracks, runs) counts its whole capacity.
+- The `Heif` or `Movie` struct itself is not counted, nor is anything `Heif::image` or the sample
+  walks allocate later: those take their own `max_alloc` budget per call.
+- `read` and `parse` of one file give the same `alloc`: the copy of `meta` (or `moov`, `moof`) that
+  `read` makes is given back before it returns.
+- `alloc` is at most `max_alloc`, and is below the peak the call needed: the temporary lists of the
+  join (the `infe` list, the `iloc` items, the resolver slots) and the property parses that ended
+  as `Invalid` are not part of it.
+
+`tests/alloc.rs` measures the heap the result of `parse` keeps with a counting allocator and
+asserts it is at most `stats.alloc` plus 8 KiB (the slack for the threads of the test harness).
+
 ## MP4/MOV tracks
 
 - `max_moov_bytes` (64 MiB) is an estimate: a 2-hour 60 fps file with B-frames and AAC has about 10 MB of

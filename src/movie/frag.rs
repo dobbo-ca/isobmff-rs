@@ -120,6 +120,9 @@ pub(super) fn finish_moov(
             .copied();
         t.end_dts = stts_total(ctx, &t.st.stts)?;
     }
+    // The tracks hold copies of their `trex`; the list is dropped.
+    ctx.budget
+        .release(trexes.capacity().saturating_mul(size_of::<Trex>()));
     Ok(())
 }
 

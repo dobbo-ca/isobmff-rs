@@ -127,9 +127,13 @@ pub(crate) fn parse(ctx: &Ctx<'_>, payload: Range<u64>, depth: usize) -> Result<
                     entries = part;
                 } else {
                     let mut merged = ctx.budget.vec::<(u32, Vec<Association>)>(total)?;
+                    let old = entries.capacity().saturating_add(part.capacity());
                     merged.append(&mut entries);
                     merged.append(&mut part);
                     entries = merged;
+                    // The two lists are dropped; their associations moved.
+                    ctx.budget
+                        .release(old.saturating_mul(size_of::<(u32, Vec<Association>)>()));
                 }
             }
             _ => super::keep(ctx, &mut other, &h)?,
