@@ -901,14 +901,17 @@ pub(crate) fn parse(ctx: &Ctx<'_>, hdr: &BoxHeader, ftyp: &Ftyp) -> Result<(Meta
 
     let mut assoc: Entries = budget.vec::<(u32, Vec<Association>)>(4)?;
     assoc.push((1, main_list));
-    if have_alpha {
-        assoc.push((2, alpha_list));
-    }
-    if gain_map.is_some() {
-        assoc.push((3, tmap_list));
-    }
-    if have_gain_item {
-        assoc.push((4, gain_list));
+    // The list of an item that does not exist was charged and is dropped.
+    for (id, have, list) in [
+        (2, have_alpha, alpha_list),
+        (3, gain_map.is_some(), tmap_list),
+        (4, have_gain_item, gain_list),
+    ] {
+        if have {
+            assoc.push((id, list));
+        } else {
+            budget.release(list.capacity().saturating_mul(size_of::<Association>()));
+        }
     }
 
     let mut items = budget.vec::<ItemInfo>(6)?;

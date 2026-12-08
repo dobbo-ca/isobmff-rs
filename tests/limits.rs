@@ -246,3 +246,59 @@ fn one_thread_and_the_default_give_equal_results() {
         assert_eq!(a.top_level_images(), b.top_level_images(), "{name}");
     }
 }
+
+/// `single()` with `n` more compatible brands in its `ftyp`.
+fn with_brands(n: usize) -> Vec<u8> {
+    let file = single();
+    let mut body = b"heic\0\0\0\0mif1heic".to_vec();
+    for _ in 0..n {
+        body.extend_from_slice(b"zzzz");
+    }
+    cat(&[&bx(b"ftyp", &body), &file[box_len(&file, 0)..]])
+}
+
+#[test]
+fn stats_alloc_is_what_the_result_keeps() {
+    let c = AtomicBool::new(false);
+    let d = Limits::default();
+    for (name, file) in all_files() {
+        let heif = isobmff::parse(&file, &d, &c).unwrap();
+        assert!(heif.stats.alloc <= d.max_alloc, "{name}");
+        // `read` copies `meta` and gives the copy back: the same figure as `parse`.
+        let read = isobmff::read(Cursor::new(&file[..]), &d, &c).unwrap();
+        assert_eq!(read.stats.alloc, heif.stats.alloc, "{name}");
+    }
+    for file in [single(), grid()] {
+        assert!(isobmff::parse(&file, &d, &c).unwrap().stats.alloc > 0);
+    }
+
+    // Every compatible brand is 4 bytes.
+    let n = 10_000;
+    let base = isobmff::parse(&with_brands(0), &d, &c).unwrap().stats.alloc;
+    let more = isobmff::parse(&with_brands(n), &d, &c).unwrap().stats.alloc;
+    assert!(more >= base + 4 * n, "{base} {more}");
+}
+
+#[test]
+fn many_brands_are_charged_to_max_alloc() {
+    let c = AtomicBool::new(false);
+    let n = 10_000;
+    let file = with_brands(n);
+    let small = Limits {
+        max_alloc: 4 * n - 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        isobmff::parse(&file, &small, &c).err(),
+        exceeded(Limit::Alloc)
+    );
+    assert_eq!(
+        isobmff::read(Cursor::new(&file[..]), &small, &c).err(),
+        exceeded(Limit::Alloc)
+    );
+    let fits = Limits {
+        max_alloc: 1 << 20,
+        ..Limits::default()
+    };
+    assert!(isobmff::parse(&file, &fits, &c).is_ok());
+}

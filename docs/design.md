@@ -317,7 +317,7 @@ pub struct Heif {
     pub iprp_other: Vec<(FourCc, Extent)>,  // iprp children other than ipco/ipma, whole box
     pub mini: Option<Mini>,         // the top-level `mini` box, when the file has one instead of `meta`
     pub has_moov: bool,
-    pub stats: Stats,               // boxes visited, max depth
+    pub stats: Stats,               // boxes visited, max depth, bytes the result keeps charged
 }
 pub struct Item { pub id: u32, pub item_type: FourCc, pub name: String, pub content_type: String,
                   pub content_encoding: String, pub uri_type: String, pub hidden: bool, pub protection_index: u16,

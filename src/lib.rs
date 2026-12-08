@@ -461,7 +461,11 @@ pub fn read<R: Read + Seek>(mut r: R, limits: &Limits, cancel: &AtomicBool) -> R
     } else {
         (meta::parse(&ctx, &hdr)?, None)
     };
-    graph::build(&ctx, ftyp, has_moov, meta, mini, &mut ReadFetch(&mut r))
+    let mut heif = graph::build(&ctx, ftyp, has_moov, meta, mini, &mut ReadFetch(&mut r))?;
+    // The copy of `meta` is dropped when the call returns.
+    budget.release(len);
+    heif.stats.alloc = budget.used();
+    Ok(heif)
 }
 
 /// Entry points for the fuzz targets: one per parser, on a raw box payload (the bytes after the

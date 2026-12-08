@@ -768,6 +768,7 @@ fn read_equals_parse_and_walks_through_a_reader() {
         assert_eq!(a, b, "{name}");
         assert_eq!(a.stats, b.stats, "{name}");
         assert!(a.stats.boxes > 10, "{name}");
+        assert!(a.stats.alloc > 0 && a.stats.alloc <= d.max_alloc, "{name}");
         // A walk through `&mut reader` is the same as through a `Cursor` by value.
         let mut r = Cursor::new(&f[..]);
         for t in &a.tracks {

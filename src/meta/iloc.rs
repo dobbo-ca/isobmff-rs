@@ -391,7 +391,14 @@ pub(crate) fn resolve_all(
         out.push(if it.method == 2 {
             None
         } else {
-            Some(resolve(it, idat, ctx.src.file_len))
+            let held = it.extents.capacity();
+            let r = resolve(it, idat, ctx.src.file_len);
+            if r.is_err() {
+                // The extents `resolve` took are dropped with the error.
+                let gone = held.saturating_sub(it.extents.capacity());
+                ctx.budget.release(gone.saturating_mul(size_of::<Extent>()));
+            }
+            Some(r)
         });
     }
     let locs: &[IlocItem] = locs;
@@ -414,6 +421,11 @@ pub(crate) fn resolve_all(
     for pos in 0..locs.len() {
         solver.solve(pos, 0)?;
     }
+    // `hops` and `busy` are dropped with the solver.
+    ctx.budget.release(
+        locs.len()
+            .saturating_mul(size_of::<u8>().saturating_add(size_of::<bool>())),
+    );
     Ok(solver.out)
 }
 

@@ -55,13 +55,18 @@ pub(crate) trait Fetch {
     fn fetch(&mut self, extent: Extent, out: &mut Vec<u8>) -> Result<(), Error>;
 }
 
-/// What the file counts, for the corpus statistics.
+/// What the file counts, for the corpus statistics, and the memory the result keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
     /// Boxes visited.
     pub boxes: usize,
     /// The deepest box nesting, top level = 0.
     pub max_depth: usize,
+    /// The bytes of the result still charged to `max_alloc` when the call returned: what the
+    /// result keeps of the buffers whose size comes from the input, counted by their size in
+    /// memory (Vec headers, the `Arc` counters and string lengths included, the struct of the
+    /// result itself not). A Vec that grew by doubling counts its whole capacity.
+    pub alloc: usize,
 }
 
 /// The parsed derived payload of a `grid`, `iovl` or `tmap` item.
@@ -135,7 +140,7 @@ pub struct Heif {
     pub mini: Option<Mini>,
     /// The file has a top-level `moov` box (not parsed in this version).
     pub has_moov: bool,
-    /// Box counts of the parse.
+    /// Box counts of the parse and the bytes the result keeps.
     pub stats: Stats,
     max_pixels: u64,
     /// The `max_alloc` of the parse: the budget of each [`Heif::image`] call.
@@ -413,15 +418,21 @@ fn derive<F: Fetch>(
     for e in extents {
         fetch.fetch(*e, &mut buf)?;
     }
+    let before = ctx.budget.used();
     let parsed = match what {
         "grid" => parse_grid(&buf, ctx.limits).map(Derived::Grid),
         "iovl" => parse_iovl(&buf, ctx.limits, ctx.budget).map(Derived::Overlay),
         _ => parse_tmap(&buf).map(Derived::Tmap),
     };
+    let charged = ctx.budget.used().saturating_sub(before);
     ctx.budget.release(held);
     match parsed {
         Ok(d) => Ok(Some(Ok(d))),
-        Err(e) if soft(&e) => Ok(Some(Err(e))),
+        Err(e) if soft(&e) => {
+            // What the parse charged before it failed is not kept.
+            ctx.budget.release(charged);
+            Ok(Some(Err(e)))
+        }
         Err(e) => Err(e),
     }
 }
@@ -475,6 +486,12 @@ pub(crate) fn build<F: Fetch>(
     let mut resolved = iloc::resolve_all(&mut locs, &refs, &fwd, idat, ctx)?;
     let mut items = budget.vec::<Item>(n)?;
     let mut derived_spent = 0usize;
+    let infos_bytes = infos
+        .capacity()
+        .saturating_mul(size_of::<crate::meta::iinf::ItemInfo>());
+    let resolved_bytes = resolved
+        .capacity()
+        .saturating_mul(size_of::<Option<iloc::Resolved>>());
     for info in infos {
         budget.check_cancel()?;
         let (construction_method, data) = match locs.binary_search_by_key(&info.id, |i| i.id) {
@@ -517,6 +534,32 @@ pub(crate) fn build<F: Fetch>(
             derived,
         });
     }
+    // The input of the join is dropped here: the `infe` list (its strings moved to the items),
+    // the `iloc` items (their extents moved to the items, or were given back), the slots of the
+    // resolver, and the associations of ids without an item.
+    let mut spare = infos_bytes
+        .saturating_add(resolved_bytes)
+        .saturating_add(locs.capacity().saturating_mul(size_of::<iloc::IlocItem>()))
+        .saturating_add(
+            assoc
+                .capacity()
+                .saturating_mul(size_of::<(u32, Vec<Association>)>()),
+        );
+    for l in &locs {
+        spare = spare
+            .saturating_add(l.extents.capacity().saturating_mul(size_of::<Extent>()))
+            .saturating_add(l.extent_index.capacity().saturating_mul(size_of::<u64>()));
+    }
+    for e in &assoc {
+        spare = spare.saturating_add(e.1.capacity().saturating_mul(size_of::<Association>()));
+    }
+    // The data of an `iloc` item without an `infe` was not taken.
+    for slot in &resolved {
+        if let Some(Ok(v)) = slot {
+            spare = spare.saturating_add(v.capacity().saturating_mul(size_of::<Extent>()));
+        }
+    }
+    budget.release(spare);
     let mut to_total: usize = 0;
     for r in &refs {
         to_total = to_total.saturating_add(r.to.len());
@@ -545,6 +588,7 @@ pub(crate) fn build<F: Fetch>(
     // Sorted by (entity, group, position): dedup keeps the first position of each pair.
     altr.sort_unstable();
     altr.dedup_by_key(|a| (a.0, a.1));
+    let alloc = budget.used();
     Ok(Heif {
         ftyp,
         primary,
@@ -559,6 +603,7 @@ pub(crate) fn build<F: Fetch>(
         stats: Stats {
             boxes: ctx.boxes.get(),
             max_depth: ctx.max_depth.get(),
+            alloc,
         },
         max_pixels: ctx.limits.max_pixels,
         max_alloc: AllocCap(ctx.limits.max_alloc),

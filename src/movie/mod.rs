@@ -42,7 +42,7 @@ pub struct Movie {
     /// boxes come last (they are parsed after `moov`). The first `ftyp`, the first `moov` and the
     /// `moof` boxes themselves are not listed (a second `moov` is).
     pub other_boxes: Vec<(FourCc, Extent)>,
-    /// Boxes visited and the deepest nesting.
+    /// Boxes visited, the deepest nesting and the bytes the result keeps.
     pub stats: Stats,
 }
 
@@ -217,6 +217,12 @@ impl Top {
         }
     }
 
+    /// Gives back the charge of the `moof` header list, which the result does not keep.
+    fn release_moofs(&mut self, budget: &Budget<'_>) {
+        budget.release(self.moofs.capacity().saturating_mul(size_of::<BoxHeader>()));
+        self.moofs = Vec::new();
+    }
+
     fn finish(self, stats: Stats) -> Result<Movie, Error> {
         let moov = self.moov.ok_or(Error::NoMoov)?;
         Ok(Movie {
@@ -288,9 +294,11 @@ pub fn parse_movie(data: &[u8], limits: &Limits, cancel: &AtomicBool) -> Result<
         }
         budget.release(frag::index_bytes(index.len()));
     }
+    top.release_moofs(&budget);
     let stats = Stats {
         boxes: ctx.boxes.get(),
         max_depth: ctx.max_depth.get(),
+        alloc: budget.used(),
     };
     top.finish(stats)
 }
@@ -388,9 +396,11 @@ pub fn read_movie<R: Read + Seek>(
         }
         budget.release(frag::index_bytes(index.len()));
     }
+    top.release_moofs(&budget);
     let stats = Stats {
         boxes: walk.boxes.get(),
         max_depth: walk.max_depth.get(),
+        alloc: budget.used(),
     };
     top.finish(stats)
 }

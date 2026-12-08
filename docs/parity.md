@@ -364,7 +364,7 @@ Oracle for `isobmff::write_avif` (`src/write.rs`, docs/writer.md): libavif v1.4.
 
 `oracle stats <in-dir> <out.tsv>` writes one line per file: name, boxes, max depth, items,
 largest reference count of one iref entry, largest grid (tiles), largest extent count of one
-item, properties. isobmff-rs exposes these as `Heif::stats` (`Stats { boxes, max_depth }`) plus
+item, properties. isobmff-rs exposes these as `Heif::stats` (`Stats { boxes, max_depth, alloc }`) plus
 counts of the public vectors. run.sh puts the maxima in summary.md.
 
 ## Not gated

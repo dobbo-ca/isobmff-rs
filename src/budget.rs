@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{Error, Limit, Limits};
 
+/// The two counters in front of the value of an `Arc` allocation.
+pub(crate) const ARC_HEADER: usize = 2 * size_of::<usize>();
+
 /// One per public call. Not `Sync`: the crate runs on the calling thread only.
 pub(crate) struct Budget<'a> {
     used: Cell<usize>,
@@ -39,6 +42,11 @@ impl<'a> Budget<'a> {
             .ok_or(Error::LimitExceeded(Limit::Alloc))?;
         self.used.set(used);
         Ok(())
+    }
+
+    /// The bytes charged and not given back so far.
+    pub(crate) fn used(&self) -> usize {
+        self.used.get()
     }
 
     /// Gives back `n` bytes charged before (a temporary buffer that was dropped).
@@ -74,17 +82,32 @@ impl<'a> Budget<'a> {
             Ok(s) => Ok(s),
             Err(e) => {
                 // The lossy copy is at most 3 bytes per input byte.
-                self.charge(src.len().saturating_mul(3))?;
-                Ok(String::from_utf8_lossy(e.as_bytes()).into_owned())
+                let bound = src.len().saturating_mul(3);
+                self.charge(bound)?;
+                let s = String::from_utf8_lossy(e.as_bytes()).into_owned();
+                // The bytes copy is dropped; the string keeps its own capacity.
+                self.release(src.len().saturating_add(bound));
+                self.charge(s.capacity())?;
+                Ok(s)
             }
         }
     }
 
-    /// A charged shared string of `src` (see [`string`](Self::string)).
+    /// A charged shared string of `src` (see [`string`](Self::string)). The `Arc` allocation is
+    /// the string plus its two counters.
     pub(crate) fn arc_str(&self, src: &[u8]) -> Result<Arc<str>, Error> {
         let s = self.string(src)?;
-        self.charge(s.len())?;
-        Ok(Arc::from(s))
+        let n = s.capacity();
+        // The Arc block is the header plus the bytes, padded to the alignment of usize.
+        let block = s.len().saturating_add(ARC_HEADER);
+        self.charge(
+            block
+                .checked_next_multiple_of(align_of::<usize>())
+                .unwrap_or(usize::MAX),
+        )?;
+        let a = Arc::from(s);
+        self.release(n);
+        Ok(a)
     }
 
     /// `Err(Cancelled)` when the cancel flag is set.
