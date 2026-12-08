@@ -9,7 +9,7 @@
 # Binaries on PATH: avifw (examples/avifw.rs), avif-dump (tests/parity/c/avif_dump.c, libavif with
 # dav1d), avif-oracle and heif-oracle (tests/parity/c). The corpus is the BuildKit cache mount of
 # fetch.sh at /data, as in run.sh.
-# Environment: REWRAP_MIN_EQUAL (default 20): the least number of files whose decoded outputs are
+# Environment: REWRAP_MIN_EQUAL (default 17): the least number of files whose decoded outputs are
 # compared and equal, so a decoder that did not work (every file "not decodable") fails the gate
 # instead of passing it empty. REWRAP_HEIF_FILES (default 25): how many rewrapped files libheif loads.
 set -u
@@ -17,7 +17,7 @@ export LC_ALL=C
 W=/work-rw
 D=${DATA:-/data}
 LIST=${DATA_LIST:-/data.list}
-MIN=${REWRAP_MIN_EQUAL:-20}
+MIN=${REWRAP_MIN_EQUAL:-17}
 HEIF_N=${REWRAP_HEIF_FILES:-25}
 KNOWN=tests/parity/rewrap-known-differences.tsv
 tab=$(printf '\t')

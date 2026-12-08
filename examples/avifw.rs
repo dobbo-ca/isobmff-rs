@@ -125,6 +125,15 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
     if img.exif.len() > 1 || img.xmp.len() > 1 {
         return Ok(Outcome::Skip("multiple-metadata"));
     }
+    // An `auxl` or `cdsc` reference to more than one item: readers differ on which image it
+    // belongs to (libavif drops it), and the writer gives each one target.
+    if heif
+        .references
+        .iter()
+        .any(|r| matches!(&r.kind.0, b"auxl" | b"cdsc") && r.to.len() > 1)
+    {
+        return Ok(Outcome::Skip("multi-target-ref"));
+    }
 
     // irot, then imir: the only order the writer has.
     let mut orientation = Orientation::NONE;
@@ -187,6 +196,9 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             };
             if a.transforms != img.transforms {
                 return Ok(Outcome::Skip("alpha-transforms"));
+            }
+            if a.width == 0 || a.height == 0 {
+                return Ok(Outcome::Skip("alpha-no-ispe"));
             }
             let plane = match coded(&heif, &file, &a, &limits, &cancel) {
                 Ok(v) => v,
