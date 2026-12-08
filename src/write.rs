@@ -560,8 +560,9 @@ fn validate(image: &AvifImage<'_>, limits: &Limits) -> Result<(), Error> {
 /// The writer does not parse the AV1 bitstream. It checks only that `av1c` has at least 4 bytes
 /// and starts with `0x81` (marker 1, version 1), that the depths are 8, 10 or 12, that the sizes
 /// are at least 1 and within `max_pixels`, that no item data is empty, that the alpha plane has
-/// the size and depth of the colour image, that `irot` is at most 3, that Exif starts at a TIFF
-/// header (`II*\0` or `MM\0*`), and that Exif and XMP are within `max_metadata_bytes`.
+/// the size and depth of the colour image, that `irot` is at most 3, that Exif is at least the
+/// 8-byte TIFF header and starts with `II*\0` or `MM\0*`, and that Exif and XMP are within
+/// `max_metadata_bytes`.
 ///
 /// # Errors
 ///

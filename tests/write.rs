@@ -628,6 +628,24 @@ fn bad_input_is_an_error() {
         write_avif(&image, &limits, &AtomicBool::new(false)),
         Err(Error::LimitExceeded(Limit::MetadataBytes))
     );
+    // The limit counts the whole item: XMP as it is, Exif with its 4-byte offset field.
+    let at = |max_metadata_bytes: usize, image: &AvifImage<'_>| {
+        let limits = Limits {
+            max_metadata_bytes,
+            ..Limits::default()
+        };
+        write_avif(image, &limits, &AtomicBool::new(false))
+    };
+    assert!(at(XMP.len(), &image).is_ok());
+    let image = AvifImage {
+        exif: Some(EXIF),
+        ..base()
+    };
+    assert_eq!(
+        at(EXIF.len() + 3, &image),
+        Err(Error::LimitExceeded(Limit::MetadataBytes))
+    );
+    assert!(at(EXIF.len() + 4, &image).is_ok());
 }
 
 #[test]
