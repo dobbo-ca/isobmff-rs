@@ -390,7 +390,7 @@ impl Movie {
                 .iter()
                 .filter(move |_| keep_stsd)
                 .map(|e| e.range.length);
-            let hdlr = Some(t.hdlr.length).filter(|_| kept(&FourCc(*b"hdlr")));
+            let hdlr = kept(&FourCc(*b"hdlr")).then_some(t.hdlr.length);
             own.chain(entries).chain(hdlr)
         });
         let raw_bytes = top
