@@ -20,7 +20,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 RUN mkdir -p src tests/fuzz/fuzz_targets && touch src/lib.rs \
-    && for t in parse read boxes iloc iinf iref ipma ipco derived tmap movie movie_read mini transform; do touch tests/fuzz/fuzz_targets/$t.rs; done \
+    && for t in parse read boxes iloc iinf iref ipma ipco derived tmap movie movie_read movie_entry mini transform; do touch tests/fuzz/fuzz_targets/$t.rs; done \
     && cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
     && rm -rf src tests/fuzz/fuzz_targets
 

@@ -206,7 +206,10 @@ pub use limits::Limits;
 pub use meta::{Association, EntityGroup, Reference};
 pub use metadata::Metadata;
 pub use mini::{Mini, MiniAmve, MiniCclv, MiniClli, MiniGainMap, MiniHdr, MiniMdcv, MiniReve};
-pub use movie::{Edit, Movie, Sample, SampleEntry, Samples, Track, parse_movie, read_movie};
+pub use movie::{
+    Amve, Btrt, ChildCounts, Clli, Colr, Edit, Fiel, Mdcv, Movie, Pasp, RawBox, Sample,
+    SampleEntry, Samples, Track, VideoEntry, parse_movie, read_movie,
+};
 pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, Rect};
 pub use transform::{
     Chroma, Plane, Planes, Samples as PlaneSamples, apply_transforms, transformed_size,
@@ -668,6 +671,60 @@ pub mod __fuzz {
         Ok(())
     }
 
+    /// The sample-entry parser on the payload `data` of a visual entry (its 78 fixed bytes, then
+    /// the children). Gives the number of children counted in `ChildCounts` and the number the
+    /// walk saw, which are equal.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed`, limit errors.
+    pub fn entry(data: &[u8], limits: &Limits) -> Result<(u64, u64), Error> {
+        let cancel = AtomicBool::new(false);
+        let budget = Budget::new(limits, &cancel);
+        let src = Src {
+            bytes: data,
+            base: 0,
+            file_len: len(data),
+        };
+        let ctx = Ctx::new(&src, &budget, limits);
+        let hdr = BoxHeader {
+            kind: FourCc(*b"avc1"),
+            uuid: None,
+            start: 0,
+            header_len: 0,
+            end: len(data),
+        };
+        let mut walked = 0usize;
+        let e = super::movie::parse_entry(&ctx, &hdr, true, &mut walked)?;
+        let n = e.video.map(|v| v.counts).unwrap_or_default();
+        let counted = [
+            n.hvcc,
+            n.avcc,
+            n.av1c,
+            n.vvcc,
+            n.dvcc,
+            n.dvvc,
+            n.colr_nclx,
+            n.colr_nclc,
+            n.colr_icc,
+            n.colr_other,
+            n.pasp,
+            n.clap,
+            n.mdcv,
+            n.clli,
+            n.amve,
+            n.btrt,
+            n.fiel,
+            n.lhvc,
+            n.vexu,
+            n.gama,
+            n.other,
+        ]
+        .iter()
+        .fold(0u64, |a, &c| a.saturating_add(u64::from(c)));
+        Ok((counted, walked as u64))
+    }
+
     /// The `ftyp` parser.
     ///
     /// # Errors
@@ -1014,6 +1071,7 @@ mod tests {
             let _ = __fuzz::ftyp(data, &l);
             let _ = __fuzz::movie(data, &l);
             let _ = __fuzz::mini(data, &l);
+            let _ = __fuzz::entry(data, &l);
         }
     }
 }

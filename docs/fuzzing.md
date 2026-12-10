@@ -3,7 +3,7 @@
 `tests/fuzz` is a cargo-fuzz crate (run with `--fuzz-dir tests/fuzz`); it is the only place that
 depends on `libfuzzer-sys`. One target per entry point. Each runs with small `Limits` and checks
 that the call returns (never panics, never hangs); an error may be any variant. Parser targets
-call `isobmff::__fuzz::*` (hidden, `fn(&[u8], &Limits) -> Result<(), Error>` on a raw box payload).
+call `isobmff::__fuzz::*` (hidden, `fn(&[u8], &Limits) -> Result<(), Error>` on a raw box payload; `entry` returns `Result<(u64, u64), Error>`, the counted and walked children, so the target can assert they are equal).
 
 | Target | Entry point | Checks |
 |---|---|---|
@@ -19,6 +19,7 @@ call `isobmff::__fuzz::*` (hidden, `fn(&[u8], &Limits) -> Result<(), Error>` on 
 | `tmap` | `__fuzz::tmap` | ISO 21496-1 payload, both layouts |
 | `movie` | `__fuzz::movie` | `parse_movie` on the whole input (`moov` and every `moof`: `trex`, `tfhd`, `tfdt`, `trun`), then for every track a walk of its first 65 536 samples (moov and fragment samples), `sync_samples(4)` and `sync_sample_at` at `i64::MIN`, 0 and `i64::MAX`, over `Cursor::new(data)` (the walks stop at a sample number above twice the input length, so they need no sample-count skip) |
 | `movie_read` | `read_movie` over a `Cursor` | equals `parse_movie` (`Ok` and `Err`; each `moof` is copied and parsed in turn), and the first 256 samples of every track are equal |
+| `movie_entry` | `__fuzz::entry` | the payload of a visual sample entry (78 fixed bytes, then children) through `parse_entry`; the `ChildCounts` (a type-less `colr` in `colr_other` included) sum to the number of children walked |
 | `transform` | `apply_transforms` and `transformed_size` | up to 160 x 160 planes, any chroma, 8 or 16 bits per plane, extra planes, up to six transforms with arbitrary clap fields, generous or small limits; no panic; with a valid layout, `Ok` from `transformed_size`, generous limits and no cancel, `apply_transforms` must return `Ok` (with small limits only `LimitExceeded` is allowed besides); on `Ok` the output size equals `transformed_size`, the layout is valid, and rotating 4 times or mirroring twice restores the input |
 | `mini` | `__fuzz::mini` | the bit header and chunks of a `mini` box, then the graph built from it (the `ftyp` minor version is `avif` for an even length, `heic` for an odd one) |
 
@@ -28,7 +29,7 @@ charging.
 ## CI
 
 `.github/workflows/fuzz.yml` runs weekly, Monday 12:23 UTC (`cron: '23 12 * * 1'`), and on
-`workflow_dispatch`; never on push or pull request. Matrix over the fourteen targets with
+`workflow_dispatch`; never on push or pull request. Matrix over the fifteen targets with
 `max-parallel: 2` (x86 only: no SIMD, so no arm64 job; the conventions ask for a fuzz-arm64 matrix, left out on purpose). Each target runs
 `cargo +nightly fuzz run --fuzz-dir tests/fuzz <target> ... -- -max_total_time=$MAX_TOTAL_TIME
 -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512`. Crash artifacts are uploaded; the grown
@@ -49,10 +50,11 @@ gh workflow run fuzz.yml --ref <branch> -f only=tmap
 
 2.5 h, 0 crashes: fuzz.yml run 44581507012 on main 68eaa95, 10 targets x 900 s.
 
-Five targets (`iloc`, `iinf`, `iref`, `ipma`, `ipco`) and `derived`, `tmap` and `mini` take a raw box or
+Five targets (`iloc`, `iinf`, `iref`, `ipma`, `ipco`) and `derived`, `tmap`, `mini` and `movie_entry` take a raw box or
 item payload, which a whole-file seed never reaches. `tests/fuzz/payload-seeds/<target>/` holds
 small hand-written payloads for them; the workflow passes that directory as an extra seed dir.
 The `movie` and `movie_read` targets take whole files, but a fragmented file is rare in a corpus cut at
 64 KiB, so `payload-seeds/movie/fragmented` and `payload-seeds/movie_read/fragmented` (the same 476 bytes,
 written with `printf`: `ftyp`, `moov` with `mvex`/`trex`, one `moof` with `tfhd`, `tfdt` and `trun`, `mdat`)
 seed the fragment parsers. `tests/movie.rs` parses that file, so a change to the format shows there.
+`payload-seeds/movie_entry` has one visual entry payload per listed child (`pasp`, `colr` nclx, nclc and prof, `clap`, `mdcv`, `clli`, `amve`, `btrt`, `fiel`, `dvcC`, `dvvC`) and one with a QuickTime 4-byte terminator, each 78 zero bytes (with a data reference index of 1) then the children, written with `printf`.

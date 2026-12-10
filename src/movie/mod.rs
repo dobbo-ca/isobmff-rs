@@ -2,6 +2,7 @@
 //! `mvex`, kept as ranges of the file and walked on demand ([`Track::samples`],
 //! [`Track::sync_samples`], [`Track::sync_sample_at`]).
 
+mod entry;
 mod frag;
 mod stbl;
 mod walk;
@@ -16,6 +17,7 @@ use crate::{Error, Extent, FourCc, Ftyp, Limit, Limits, Stats, ftyp, io_err, rea
 
 use stbl::{Chunks, Sizes, Stbl, Table};
 
+pub use entry::{Amve, Btrt, ChildCounts, Clli, Colr, Fiel, Mdcv, Pasp, RawBox, VideoEntry};
 pub use walk::Samples;
 
 /// The first top-level box of a movie file (QuickTime files need no `ftyp`).
@@ -121,9 +123,23 @@ pub struct SampleEntry {
     /// The children of a visual entry after its 78 fixed bytes (`hvcC`, `colr`, `pasp`, ...),
     /// parsed like the properties of `ipco`. Empty for other entries.
     pub boxes: Vec<Property>,
+    /// The typed view of those children: `Some` for every visual entry, `None` for the others.
+    pub video: Option<VideoEntry>,
 }
 
 impl SampleEntry {
+    /// The number of codec configuration children: `hvcC`, `avcC`, `av1C` and `vvcC` together
+    /// (0 for an entry that is not visual).
+    pub fn config_count(&self) -> u32 {
+        self.video.map_or(0, |v| {
+            let n = v.counts;
+            n.hvcc
+                .saturating_add(n.avcc)
+                .saturating_add(n.av1c)
+                .saturating_add(n.vvcc)
+        })
+    }
+
     /// The first child of type `hvcC`, `avcC`, `av1C` or `vvcC`. `hvcC` and `av1C` are parsed;
     /// `avcC` and `vvcC` are [`PropValue::Unknown`](crate::PropValue::Unknown) with the payload
     /// range.
@@ -793,7 +809,7 @@ fn parse_stsd(
     Ok(out)
 }
 
-fn parse_entry(
+pub(crate) fn parse_entry(
     ctx: &Ctx<'_>,
     h: &BoxHeader,
     visual: bool,
@@ -805,6 +821,7 @@ fn parse_entry(
     let data_reference_index = c.u16()?;
     let mut size = None;
     let mut boxes = Vec::new();
+    let mut video = None;
     if visual {
         c.skip(16)?; // pre_defined, reserved, pre_defined[3]
         let width = c.u16()?;
@@ -812,13 +829,17 @@ fn parse_entry(
         c.skip(50)?; // resolutions, reserved, frame_count, compressorname, depth, pre_defined
         size = Some((width, height));
         let mut kids = Boxes::new(ctx, c.offset()..p.end, 7, false)?.lenient_tail();
+        let mut v = VideoEntry::default();
         while let Some(k) = kids.next_box()? {
             *props = props.saturating_add(1);
             if *props > ctx.limits.max_properties {
                 return Err(Error::LimitExceeded(Limit::Properties));
             }
-            push(ctx.budget, &mut boxes, parse_property(ctx, &k)?)?;
+            let prop = parse_property(ctx, &k)?;
+            v.add(&k, ctx.slice(k.payload())?, &prop);
+            push(ctx.budget, &mut boxes, prop)?;
         }
+        video = Some(v);
     }
     Ok(SampleEntry {
         kind: h.kind,
@@ -826,6 +847,7 @@ fn parse_entry(
         data_reference_index,
         size,
         boxes,
+        video,
     })
 }
 
