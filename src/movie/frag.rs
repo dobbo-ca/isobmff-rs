@@ -81,6 +81,7 @@ pub(super) fn parse_mvex(ctx: &Ctx<'_>, h: &BoxHeader, out: &mut Vec<Trex>) -> R
 /// The sum of the `stts` deltas: where the fragments of a track start when no `tfdt` says.
 fn stts_total(ctx: &Ctx<'_>, t: &Table) -> Result<i64, Error> {
     const BAD: Error = Error::Malformed("stts");
+    const TIMING: Error = Error::Unsupported("timing");
     let end = t.entries.end().ok_or(BAD)?;
     let bytes = ctx.slice(t.entries.offset..end)?;
     let mut total: u64 = 0;
@@ -94,9 +95,9 @@ fn stts_total(ctx: &Ctx<'_>, t: &Table) -> Result<i64, Error> {
         total = u64::from(n)
             .checked_mul(u64::from(d))
             .and_then(|x| total.checked_add(x))
-            .ok_or(BAD)?;
+            .ok_or(TIMING)?;
     }
-    i64::try_from(total).map_err(|_| BAD)
+    i64::try_from(total).map_err(|_| TIMING)
 }
 
 /// After the `moov` walk: gives every track its `trex` (a duplicate is `Malformed("trex")`) and
@@ -170,7 +171,7 @@ fn parse_tfdt(bytes: &[u8]) -> Result<i64, Error> {
         1 => c.u64()?,
         _ => return Err(BAD),
     };
-    i64::try_from(t).map_err(|_| BAD)
+    i64::try_from(t).map_err(|_| Error::Unsupported("timing"))
 }
 
 /// What a `traf` has settled when its `trun` boxes are read.
@@ -244,7 +245,7 @@ fn parse_trun(ctx: &Ctx<'_>, h: &BoxHeader, tf: &Traf) -> Result<(Run, u64, i64)
     let dts_end = i64::try_from(dur)
         .ok()
         .and_then(|d| tf.dts.checked_add(d))
-        .ok_or(BAD)?;
+        .ok_or(Error::Unsupported("timing"))?;
     let run = Run {
         count,
         start,

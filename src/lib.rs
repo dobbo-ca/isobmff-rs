@@ -207,8 +207,8 @@ pub use meta::{Association, EntityGroup, Reference};
 pub use metadata::Metadata;
 pub use mini::{Mini, MiniAmve, MiniCclv, MiniClli, MiniGainMap, MiniHdr, MiniMdcv, MiniReve};
 pub use movie::{
-    Amve, Btrt, ChildCounts, Clli, Colr, Edit, Fiel, Mdcv, Movie, Pasp, RawBox, Sample,
-    SampleEntry, Samples, Track, VideoEntry, parse_movie, read_movie,
+    Amve, Btrt, ChildCounts, Clli, Colr, Edit, Fiel, Mdcv, Movie, Pasp, Presentation, RawBox,
+    Sample, SampleEntry, Samples, Track, VideoEntry, parse_movie, read_movie,
 };
 pub use movie::{ApertureDim, BoxFacts, MetaBox, MetaForm, RawBoxes, Tapt, children};
 pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, Rect};
@@ -737,8 +737,9 @@ pub mod __fuzz {
         super::ftyp::parse(data, &budget).map(|_| ())
     }
 
-    /// `parse_movie`, then for every track a walk of the first 65 536 samples, `sync_samples(4)` and
-    /// `sync_sample_at` at `i64::MIN`, 0 and `i64::MAX`, all over `Cursor::new(data)`; then
+    /// `parse_movie`, then for every track a walk of the first 65 536 samples, the same walk of
+    /// `presentation()`, `sync_samples(4)` and `sync_sample_at` at `i64::MIN`, 0 and `i64::MAX`, all
+    /// over `Cursor::new(data)`; then
     /// `Movie::facts(&[])` and `children` on every raw-box extent, `MetaBox` (with `keys`/`ilst`),
     /// `Tapt` and sample entry (results ignored).
     ///
@@ -751,6 +752,8 @@ pub mod __fuzz {
         for t in &m.tracks {
             let walk = t.samples(std::io::Cursor::new(data), limits, &cancel);
             let _ = walk.take(1 << 16).take_while(Result::is_ok).count();
+            let pres = t.presentation(std::io::Cursor::new(data), limits, &cancel);
+            let _ = pres.take(1 << 16).take_while(Result::is_ok).count();
             // The scans stop at a sample number above twice the file length: bounded by it.
             let _ = t.sync_samples(std::io::Cursor::new(data), 4, limits, &cancel);
             for at in [i64::MIN, 0, i64::MAX] {

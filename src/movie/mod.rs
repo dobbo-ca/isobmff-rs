@@ -20,7 +20,7 @@ use stbl::{Chunks, Sizes, Stbl, Table};
 
 pub use entry::{Amve, Btrt, ChildCounts, Clli, Colr, Fiel, Mdcv, Pasp, RawBox, VideoEntry};
 pub use raw::{ApertureDim, BoxFacts, MetaBox, MetaForm, RawBoxes, Tapt, children};
-pub use walk::Samples;
+pub use walk::{Presentation, Samples};
 
 /// The first top-level box of a movie file (QuickTime files need no `ftyp`).
 const FIRST: [&[u8; 4]; 7] = [
@@ -314,7 +314,8 @@ fn first_box_ok(kind: Option<&[u8]>) -> bool {
 /// [`Error::UnknownFormat`] when the first box is not one of `ftyp moov mdat free skip wide
 /// pnot`; [`Error::NoMoov`] without a `moov`; [`Error::Truncated`] when a top-level box before
 /// `moov` runs past the end of `data` (after `moov`, a damaged tail ends the walk);
-/// [`Error::Unsupported`] for `cmov`; [`Error::Malformed`] for an invalid box (a
+/// [`Error::Unsupported`] for `cmov`, and `timing` for a fragment decode time (`tfdt`, a `trun`
+/// end, the `moov` `stts` sum) past `i64::MAX`; [`Error::Malformed`] for an invalid box (a
 /// missing or duplicate required box, a table whose count does not fit its box, a `moof` without
 /// `mvex`, a `trun` before its `tfhd` or a `trun` whose records do not fit its box, ...);
 /// [`Error::LimitExceeded`]; [`Error::OutOfMemory`]; [`Error::Cancelled`].
