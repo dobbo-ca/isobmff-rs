@@ -4,6 +4,7 @@
 
 mod entry;
 mod frag;
+mod raw;
 mod stbl;
 mod walk;
 
@@ -18,6 +19,7 @@ use crate::{Error, Extent, FourCc, Ftyp, Limit, Limits, Stats, ftyp, io_err, rea
 use stbl::{Chunks, Sizes, Stbl, Table};
 
 pub use entry::{Amve, Btrt, ChildCounts, Clli, Colr, Fiel, Mdcv, Pasp, RawBox, VideoEntry};
+pub use raw::{ApertureDim, MetaBox, MetaForm, RawBoxes, Tapt};
 pub use walk::Samples;
 
 /// The first top-level box of a movie file (QuickTime files need no `ftyp`).
@@ -46,6 +48,20 @@ pub struct Movie {
     pub other_boxes: Vec<(FourCc, Extent)>,
     /// Boxes visited, the deepest nesting and the bytes the result keeps.
     pub stats: Stats,
+    /// The index in `other_boxes` where the children of the `moof` boxes start: everything
+    /// before it is a top-level box or a `moov` child.
+    pub fragment_other_from: usize,
+    /// The raw boxes of the top level (`tref` and `tapt` are empty).
+    pub top: RawBoxes,
+    /// The raw boxes among the children of `moov` (`tref` and `tapt` are empty).
+    pub moov: RawBoxes,
+    /// Every `meta` that is a child of a `moof` or a `traf`, or of a `udta` there, in file order.
+    /// Other fragment-level `udta` and `uuid` boxes are in `other_boxes` only.
+    pub frag_meta: Vec<MetaBox>,
+    /// The bytes after the last complete top-level box: `None` when the top-level boxes end
+    /// exactly at the end of the file. A damaged tail after `moov` (a box header or size that
+    /// runs past the end, trailing bytes shorter than a header) is the rest of the file.
+    pub tail: Option<Extent>,
 }
 
 impl Movie {
@@ -83,6 +99,8 @@ pub struct Track {
     pub height: u32,
     /// `mdia/hdlr` handler type (`vide`, `pict`, `soun`, ...).
     pub handler: FourCc,
+    /// The whole `mdia/hdlr` box.
+    pub hdlr: Extent,
     /// `mdhd` timescale. 0 is kept: check it before dividing.
     pub timescale: u32,
     /// `mdhd` duration in `timescale` ticks.
@@ -100,6 +118,10 @@ pub struct Track {
     /// `sgpd`, ...) and every other child of its `traf` boxes (`senc`, `saiz`, ...), type and
     /// whole-box range, in file order.
     pub other_boxes: Vec<(FourCc, Extent)>,
+    /// The index in `other_boxes` where the children of the `traf` boxes start.
+    pub fragment_other_from: usize,
+    /// The raw boxes among the children of the `trak` (`udta`, `meta`, `uuid`, `tref`, `tapt`).
+    pub raw: RawBoxes,
     st: Stbl,
     /// The `trex` defaults of `mvex`.
     trex: Option<frag::Trex>,
@@ -206,6 +228,14 @@ struct Top {
     other: Vec<(FourCc, Extent)>,
     /// Every top-level `moof`, parsed after the walk (a `moof` may come before `moov`).
     moofs: Vec<BoxHeader>,
+    /// The raw boxes of the top level.
+    raw: RawBoxes,
+    /// The `meta` boxes of every `moof` and `traf`.
+    frag_meta: Vec<MetaBox>,
+    /// `other.len()` when the first `moof` is parsed.
+    frag_from: usize,
+    /// The bytes after the last complete top-level box.
+    tail: Option<Extent>,
 }
 
 impl Top {
@@ -249,8 +279,21 @@ impl Top {
             fragmented: moov.fragmented,
             other_boxes: self.other,
             stats,
+            fragment_other_from: self.frag_from,
+            top: self.raw,
+            moov: moov.raw,
+            frag_meta: self.frag_meta,
+            tail: self.tail,
         })
     }
+}
+
+/// The rest of a file of `file_len` bytes after `pos`, `None` when `pos` is its end.
+fn tail_from(pos: u64, file_len: u64) -> Option<Extent> {
+    (pos < file_len).then(|| Extent {
+        offset: pos,
+        length: file_len.saturating_sub(pos),
+    })
 }
 
 fn first_box_ok(kind: Option<&[u8]>) -> bool {
@@ -289,6 +332,7 @@ pub fn parse_movie(data: &[u8], limits: &Limits, cancel: &AtomicBool) -> Result<
     let ctx = Ctx::new(&src, &budget, limits);
     let mut boxes = Boxes::new(&ctx, 0..src.file_len, 0, true)?;
     let mut top = Top::default();
+    let mut last: u64 = 0;
     loop {
         let h = match boxes.next_box() {
             Ok(Some(h)) => h,
@@ -300,13 +344,23 @@ pub fn parse_movie(data: &[u8], limits: &Limits, cancel: &AtomicBool) -> Result<
         match top.note(&budget, &h)? {
             Kind::Ftyp => top.ftyp = Some(ftyp::parse(ctx.slice(h.payload())?, &budget)?),
             Kind::Moov => top.moov = Some(parse_moov(&ctx, &h, &mut top.other)?),
-            Kind::Other => {}
+            Kind::Other => top.raw.note(&ctx, &h, 0, false)?,
         }
+        last = h.end;
     }
+    top.tail = tail_from(last, src.file_len);
+    top.frag_from = top.other.len();
     if let Some(m) = top.moov.as_mut() {
+        for t in &mut m.tracks {
+            t.fragment_other_from = t.other_boxes.len();
+        }
         let index = frag::track_index(&budget, &m.tracks)?;
         for h in &top.moofs {
-            frag::parse_moof(&ctx, h, m.fragmented, &mut m.tracks, &index, &mut top.other)?;
+            let mut x = frag::Loose {
+                other: &mut top.other,
+                meta: &mut top.frag_meta,
+            };
+            frag::parse_moof(&ctx, h, m.fragmented, &mut m.tracks, &index, &mut x)?;
         }
         budget.release(frag::index_bytes(index.len()));
     }
@@ -321,16 +375,18 @@ pub fn parse_movie(data: &[u8], limits: &Limits, cancel: &AtomicBool) -> Result<
 
 /// Parses the tracks of an MP4, MOV, 3GP or AVIS file from a reader. It reads the top-level box
 /// headers, `ftyp`, the whole `moov` box and then each `moof` box in turn (each at most
-/// `limits.max_moov_bytes`, charged to `max_alloc` while it is parsed) and seeks over `mdat`.
+/// `limits.max_moov_bytes`, charged to `max_alloc` while it is parsed) and seeks over `mdat`. It
+/// also copies each top-level `meta` and `udta` (which may hold a `meta`), at most
+/// `limits.max_meta_bytes` each, charged to `max_alloc` while it is scanned for [`Movie::top`].
 /// The result equals [`parse_movie`] on the same bytes. The walks on [`Track`] need the reader again.
 ///
-/// Limits enforced: those of [`parse_movie`] and `max_moov_bytes`.
+/// Limits enforced: those of [`parse_movie`], `max_moov_bytes` and `max_meta_bytes`.
 ///
 /// # Errors
 ///
 /// Those of [`parse_movie`], and [`Error::LimitExceeded`] with `Limit::MoovBytes` for a larger
-/// `moov` or `moof` (or `ftyp`); [`Error::Truncated`] when the reader ends early; [`Error::Io`] for another
-/// I/O error.
+/// `moov` or `moof` (or `ftyp`) and `Limit::MetaBytes` for a larger top-level `meta` or `udta`;
+/// [`Error::Truncated`] when the reader ends early; [`Error::Io`] for another I/O error.
 pub fn read_movie<R: Read + Seek>(
     mut r: R,
     limits: &Limits,
@@ -388,11 +444,33 @@ pub fn read_movie<R: Read + Seek>(
                 walk.max_depth.set(ctx.max_depth.get());
                 budget.release(len);
             }
-            Kind::Other => {}
+            // A top-level `meta` or `udta` (which may hold a `meta`) is copied to be scanned.
+            Kind::Other if matches!(&h.kind.0, b"meta" | b"udta") => {
+                let len = meta_len(h.end.saturating_sub(h.start), limits)?;
+                let bytes = read_vec(&mut r, &budget, h.start, len)?;
+                let src = Src {
+                    bytes: &bytes,
+                    base: h.start,
+                    file_len,
+                };
+                let ctx = Ctx::new(&src, &budget, limits);
+                ctx.boxes.set(walk.boxes.get());
+                ctx.max_depth.set(walk.max_depth.get());
+                top.raw.note(&ctx, &h, 0, false)?;
+                walk.boxes.set(ctx.boxes.get());
+                walk.max_depth.set(ctx.max_depth.get());
+                budget.release(len);
+            }
+            Kind::Other => top.raw.note(&walk, &h, 0, false)?,
         }
         pos = h.end;
     }
+    top.tail = tail_from(pos, file_len);
+    top.frag_from = top.other.len();
     if let Some(m) = top.moov.as_mut() {
+        for t in &mut m.tracks {
+            t.fragment_other_from = t.other_boxes.len();
+        }
         let index = frag::track_index(&budget, &m.tracks)?;
         for h in &top.moofs {
             let len = copy_len(h.end.saturating_sub(h.start), limits)?;
@@ -405,7 +483,11 @@ pub fn read_movie<R: Read + Seek>(
             let ctx = Ctx::new(&src, &budget, limits);
             ctx.boxes.set(walk.boxes.get());
             ctx.max_depth.set(walk.max_depth.get());
-            frag::parse_moof(&ctx, h, m.fragmented, &mut m.tracks, &index, &mut top.other)?;
+            let mut x = frag::Loose {
+                other: &mut top.other,
+                meta: &mut top.frag_meta,
+            };
+            frag::parse_moof(&ctx, h, m.fragmented, &mut m.tracks, &index, &mut x)?;
             walk.boxes.set(ctx.boxes.get());
             walk.max_depth.set(ctx.max_depth.get());
             budget.release(len);
@@ -427,6 +509,14 @@ fn copy_len(len: u64, limits: &Limits) -> Result<usize, Error> {
         .ok()
         .filter(|&l| l <= limits.max_moov_bytes)
         .ok_or(Error::LimitExceeded(Limit::MoovBytes))
+}
+
+/// The size of a top-level `meta` or `udta` that `read_movie` copies, within `max_meta_bytes`.
+fn meta_len(len: u64, limits: &Limits) -> Result<usize, Error> {
+    usize::try_from(len)
+        .ok()
+        .filter(|&l| l <= limits.max_meta_bytes)
+        .ok_or(Error::LimitExceeded(Limit::MetaBytes))
 }
 
 /// Appends to a charged `Vec`, growing by doubling; the whole new capacity is charged first.
@@ -468,6 +558,7 @@ struct Moov {
     duration: u64,
     tracks: Vec<Track>,
     fragmented: bool,
+    raw: RawBoxes,
 }
 
 /// `moov` (depth 0). Children that are not parsed are appended to `other`.
@@ -481,6 +572,7 @@ fn parse_moov(
         duration: 0,
         tracks: Vec::new(),
         fragmented: false,
+        raw: RawBoxes::default(),
     };
     let mut mvhd = None;
     let mut trexes = Vec::new();
@@ -505,7 +597,10 @@ fn parse_moov(
                 keep(ctx.budget, other, &c)?;
                 frag::parse_mvex(ctx, &c, &mut trexes)?;
             }
-            _ => keep(ctx.budget, other, &c)?,
+            _ => {
+                keep(ctx.budget, other, &c)?;
+                m.raw.note(ctx, &c, 1, false)?;
+            }
         }
     }
     (m.timescale, m.duration) = mvhd.unwrap_or((0, 0));
@@ -855,6 +950,7 @@ struct Mdia {
     timescale: u32,
     duration: u64,
     handler: FourCc,
+    hdlr: Extent,
     st: Stbl,
     stsd: BoxHeader,
 }
@@ -877,17 +973,23 @@ fn parse_mdia(
                 time_header("mdhd", ctx.slice(c.payload())?)?,
                 "mdhd",
             )?,
-            b"hdlr" => once(&mut hdlr, handler(ctx.slice(c.payload())?)?, "hdlr")?,
+            b"hdlr" => once(
+                &mut hdlr,
+                (handler(ctx.slice(c.payload())?)?, whole(&c)),
+                "hdlr",
+            )?,
             b"minf" => once(&mut minf, parse_minf(ctx, &c, tables, other)?, "minf")?,
             _ => keep(ctx.budget, other, &c)?,
         }
     }
     let (timescale, duration) = mdhd.ok_or(Error::Malformed("mdhd"))?;
     let (st, stsd) = minf.ok_or(Error::Malformed("minf"))?;
+    let (handler, hdlr) = hdlr.ok_or(Error::Malformed("hdlr"))?;
     Ok(Mdia {
         timescale,
         duration,
-        handler: hdlr.ok_or(Error::Malformed("hdlr"))?,
+        handler,
+        hdlr,
         st,
         stsd,
     })
@@ -900,6 +1002,7 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
     let mut edits = None;
     let mut tables = Vec::new();
     let mut other = Vec::new();
+    let mut raw = RawBoxes::default();
     let mut boxes = Boxes::new(ctx, h.payload(), 2, false)?;
     while let Some(c) = boxes.next_box()? {
         match &c.kind.0 {
@@ -910,7 +1013,10 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
                 "mdia",
             )?,
             b"edts" => parse_edts(ctx, &c, &mut edits, &mut other)?,
-            _ => keep(ctx.budget, &mut other, &c)?,
+            _ => {
+                keep(ctx.budget, &mut other, &c)?;
+                raw.note(ctx, &c, 2, true)?;
+            }
         }
     }
     let tk: Tkhd = tkhd.ok_or(Error::Malformed("tkhd"))?;
@@ -925,6 +1031,7 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
         width: tk.width,
         height: tk.height,
         handler: md.handler,
+        hdlr: md.hdlr,
         timescale: md.timescale,
         duration: md.duration,
         entries,
@@ -932,6 +1039,8 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
         sample_count: md.st.sizes.table.count,
         tables,
         other_boxes: other,
+        fragment_other_from: 0,
+        raw,
         st: md.st,
         trex: None,
         runs: Vec::new(),

@@ -65,7 +65,7 @@ let file = write_avif(&image, &limits, &cancel)?;
 | `max_extents` | 1 000 000 | iloc extents; work of construction method 2 | `Extents` |
 | `max_grid_tiles` | 65 536 | tiles of a grid, inputs of an iovl | `GridTiles` |
 | `max_pixels` | 1 << 30 | width x height | `Pixels` |
-| `max_meta_bytes` | 64 MiB | bytes of `meta` (or `mini`) copied by `read` | `MetaBytes` |
+| `max_meta_bytes` | 64 MiB | bytes of `meta` (or `mini`) copied by `read`, and of each top-level `meta`/`udta` copied by `read_movie` | `MetaBytes` |
 | `max_metadata_bytes` | 64 MiB | bytes of one Exif or XMP item | `MetadataBytes` |
 | `max_moov_bytes` | 64 MiB | bytes of `moov`, and of each `moof`, copied by `read_movie` | `MoovBytes` |
 

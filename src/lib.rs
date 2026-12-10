@@ -143,7 +143,7 @@
 //!
 //! - `max_alloc` (default 256 MiB) is the enforced peak of the working memory of one call: each
 //!   buffer whose size comes from the input (items, properties, references, extents, the copy of
-//!   `meta` that [`read`] makes, the copies of `moov` and `moof` that [`read_movie`] makes, the
+//!   `meta` that [`read`] makes, the copies of `moov`, `moof` and each top-level `meta` and `udta` that [`read_movie`] makes, the
 //!   windows of a sample walk, the result of [`Track::sync_samples`], metadata copies) is charged
 //!   before it is allocated. More is
 //!   [`Error::LimitExceeded`]`(`[`Limit::Alloc`]`)`.
@@ -210,6 +210,7 @@ pub use movie::{
     Amve, Btrt, ChildCounts, Clli, Colr, Edit, Fiel, Mdcv, Movie, Pasp, RawBox, Sample,
     SampleEntry, Samples, Track, VideoEntry, parse_movie, read_movie,
 };
+pub use movie::{ApertureDim, MetaBox, MetaForm, RawBoxes, Tapt};
 pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, Rect};
 pub use transform::{
     Chroma, Plane, Planes, Samples as PlaneSamples, apply_transforms, transformed_size,
@@ -755,6 +756,32 @@ pub mod __fuzz {
             }
         }
         Ok(())
+    }
+
+    /// The raw-box scan of a `meta` box whose payload is `data`, as a child of a `trak`
+    /// (`trak { meta { data } }`).
+    ///
+    /// # Errors
+    ///
+    /// `Malformed`, limit errors.
+    pub fn meta(data: &[u8], limits: &Limits) -> Result<(), Error> {
+        let too_long = || Error::LimitExceeded(Limit::Alloc);
+        let inner = u32::try_from(data.len().saturating_add(8)).map_err(|_| too_long())?;
+        let outer = inner.checked_add(8).ok_or_else(too_long)?;
+        let mut file = Vec::new();
+        file.extend_from_slice(&outer.to_be_bytes());
+        file.extend_from_slice(b"trak");
+        file.extend_from_slice(&inner.to_be_bytes());
+        file.extend_from_slice(b"meta");
+        file.extend_from_slice(data);
+        with(&file, limits, |ctx| {
+            let mut raw = movie::RawBoxes::default();
+            let mut boxes = Boxes::new(ctx, 8..len(&file), 2, false)?;
+            while let Some(c) = boxes.next_box()? {
+                raw.note(ctx, &c, 2, true)?;
+            }
+            Ok(())
+        })
     }
 }
 

@@ -191,6 +191,38 @@ fn kept(over: &mut Vec<String>, what: &str, file: &[u8]) {
     }
 }
 
+/// A movie with `n` of (`udta` holding a `meta`, a `meta`, a `uuid`) in `moov`, in its track and
+/// at the top level: the raw box lists of all three levels.
+fn movie_raw(n: usize) -> Vec<u8> {
+    let kids = cat(&[
+        &[0; 4],
+        &hdlr(b"mdir"),
+        &fbx(b"keys", 0, 0, &[0; 4]),
+        &bx(b"ilst", &[]),
+    ]);
+    let meta = bx(b"meta", &kids);
+    let extra: Vec<Vec<u8>> = (0..n)
+        .flat_map(|_| [bx(b"udta", &meta), meta.clone(), bx(b"uuid", &[0; 16])])
+        .collect();
+    let mut t = Trak::video(1, &[stts(&[]), stsc(&[]), stsz(&[]), stco(&[])]);
+    t.trak_extra = extra.clone();
+    cat(&[&mp4(&moov(&[t.build()], &extra), 100), &extra.concat()])
+}
+
+/// The heap `parse_movie` keeps must not exceed `stats.alloc`, the charge of the result, plus the
+/// slack.
+fn kept_movie(over: &mut Vec<String>, what: &str, file: &[u8]) {
+    let before = NOW.load(Ordering::Relaxed);
+    let movie = isobmff::parse_movie(file, &Limits::default(), &AtomicBool::new(false)).unwrap();
+    let held = NOW.load(Ordering::Relaxed).saturating_sub(before);
+    if held > movie.stats.alloc + SLACK {
+        over.push(format!(
+            "{what}: keeps {held} bytes, charged {}",
+            movie.stats.alloc
+        ));
+    }
+}
+
 #[test]
 fn id_lists_are_bounded_by_the_items_not_the_references() {
     let mut over = Vec::new();
@@ -206,6 +238,13 @@ fn id_lists_are_bounded_by_the_items_not_the_references() {
     ] {
         kept(&mut over, what, &file);
     }
+    // The same for the raw box lists of a movie (`udta`, `meta`, `uuid` at three levels). In this
+    // test, not one of its own: the counters are global.
+    kept_movie(
+        &mut over,
+        "movie, 2 000 udta/meta/uuid x 3",
+        &movie_raw(2_000),
+    );
 
     let file = grid_dimg();
     let heif = parse(&file);

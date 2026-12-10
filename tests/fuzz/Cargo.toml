@@ -118,3 +118,10 @@ path = "fuzz_targets/movie_entry.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "movie_meta"
+path = "fuzz_targets/movie_meta.rs"
+test = false
+doc = false
+bench = false

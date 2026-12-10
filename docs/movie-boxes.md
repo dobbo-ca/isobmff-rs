@@ -155,7 +155,8 @@ tile the file, nothing trails) is `tail.is_none()`.
   caller (`children`, below) when it must compare items.
 - `meta`, two forms. ISO (14496-12 8.11.1) and iTunes: FullBox, so a zero `u32` (version 0, flags 0) precedes
   the children. QuickTime `mdta` metadata (QTFF "Metadata"): a plain box, children start at the payload. The rule:
-  first `u32` of the payload equal to 0 is `MetaForm::FullBox`; 8 or more is a child size (`Plain`); anything
+  first `u32` of the payload equal to 0 is `MetaForm::FullBox`; 8 or more, at most the payload length, and
+  with children that tile the payload (a first pass that counts nothing) is a child size (`Plain`); anything
   else (a non-zero version or flags, 1 to 7, or a payload shorter than 4 bytes, which includes an empty `meta`)
   is `Unknown`: no children are read, `handler` is `None`, `keys` and `ilst` are empty and `iloc_file_offset` is
   `None`. It is a fact, not an error. A `meta` with a `size = 1` first child is likewise `Unknown` in the plain

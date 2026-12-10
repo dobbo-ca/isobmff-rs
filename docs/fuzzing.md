@@ -20,6 +20,7 @@ call `isobmff::__fuzz::*` (hidden, `fn(&[u8], &Limits) -> Result<(), Error>` on 
 | `movie` | `__fuzz::movie` | `parse_movie` on the whole input (`moov` and every `moof`: `trex`, `tfhd`, `tfdt`, `trun`), then for every track a walk of its first 65 536 samples (moov and fragment samples), `sync_samples(4)` and `sync_sample_at` at `i64::MIN`, 0 and `i64::MAX`, over `Cursor::new(data)` (the walks stop at a sample number above twice the input length, so they need no sample-count skip) |
 | `movie_read` | `read_movie` over a `Cursor` | equals `parse_movie` (`Ok` and `Err`; each `moof` is copied and parsed in turn), and the first 256 samples of every track are equal |
 | `movie_entry` | `__fuzz::entry` | the payload of a visual sample entry (78 fixed bytes, then children) through `parse_entry`; the `ChildCounts` (a type-less `colr` in `colr_other` included) sum to the number of children walked |
+| `movie_meta` | `__fuzz::meta` | the payload of a `meta` box as a child of a `trak`: both forms (a zero first word, a child size, neither), `hdlr`, `keys`, `ilst` and the `iloc` file-offset fact (v0..v2, every field width), no panic |
 | `transform` | `apply_transforms` and `transformed_size` | up to 160 x 160 planes, any chroma, 8 or 16 bits per plane, extra planes, up to six transforms with arbitrary clap fields, generous or small limits; no panic; with a valid layout, `Ok` from `transformed_size`, generous limits and no cancel, `apply_transforms` must return `Ok` (with small limits only `LimitExceeded` is allowed besides); on `Ok` the output size equals `transformed_size`, the layout is valid, and rotating 4 times or mirroring twice restores the input |
 | `mini` | `__fuzz::mini` | the bit header and chunks of a `mini` box, then the graph built from it (the `ftyp` minor version is `avif` for an even length, `heic` for an odd one) |
 
@@ -29,7 +30,7 @@ charging.
 ## CI
 
 `.github/workflows/fuzz.yml` runs weekly, Monday 12:23 UTC (`cron: '23 12 * * 1'`), and on
-`workflow_dispatch`; never on push or pull request. Matrix over the fifteen targets with
+`workflow_dispatch`; never on push or pull request. Matrix over the sixteen targets with
 `max-parallel: 2` (x86 only: no SIMD, so no arm64 job; the conventions ask for a fuzz-arm64 matrix, left out on purpose). Each target runs
 `cargo +nightly fuzz run --fuzz-dir tests/fuzz <target> ... -- -max_total_time=$MAX_TOTAL_TIME
 -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512`. Crash artifacts are uploaded; the grown
@@ -58,3 +59,6 @@ The `movie` and `movie_read` targets take whole files, but a fragmented file is 
 written with `printf`: `ftyp`, `moov` with `mvex`/`trex`, one `moof` with `tfhd`, `tfdt` and `trun`, `mdat`)
 seed the fragment parsers. `tests/movie.rs` parses that file, so a change to the format shows there.
 `payload-seeds/movie_entry` has one visual entry payload per listed child (`pasp`, `colr` nclx, nclc and prof, `clap`, `mdcv`, `clli`, `amve`, `btrt`, `fiel`, `dvcC`, `dvvC`) and one with a QuickTime 4-byte terminator, each 78 zero bytes (with a data reference index of 1) then the children, written with `printf`.
+`movie_meta` takes a `meta` payload, which a whole-file seed never reaches: `payload-seeds/movie_meta/` holds a FullBox
+`meta` and a plain one (`hdlr`, `keys`, `ilst`, and for the first an `iloc` v0) and two built around an `iloc` (v1 with a
+method 0 extent of length 0, v2 with method 2). `tests/movie_raw.rs` parses them.

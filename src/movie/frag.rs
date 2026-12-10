@@ -4,6 +4,7 @@
 //! them. Parsing sums the durations and sizes of each run once (constant memory, the cancel flag
 //! every 4096 records) to know where the next run starts.
 
+use super::raw::{MetaBox, note_frag};
 use super::stbl::Table;
 use super::{Track, keep, push};
 use crate::boxes::{BoxHeader, Boxes, Ctx, Cur, be32, full_header};
@@ -262,6 +263,13 @@ fn parse_trun(ctx: &Ctx<'_>, h: &BoxHeader, tf: &Traf) -> Result<(Run, u64, i64)
     Ok((run, end, dts_end))
 }
 
+/// Where a `moof` parse puts what it does not parse: the boxes kept as ranges and the `meta`
+/// boxes it scans.
+pub(super) struct Loose<'a> {
+    pub(super) other: &'a mut Vec<(FourCc, Extent)>,
+    pub(super) meta: &'a mut Vec<MetaBox>,
+}
+
 /// `traf` (depth 1 box). A `traf` with no `tfhd` and no `tfdt` or `trun`, of a track that is not
 /// in `moov` or of a track without `trex` is kept whole in `other`. `implicit` is where the data
 /// of the last run of this `moof` ended.
@@ -272,7 +280,7 @@ fn parse_traf(
     implicit: &mut u64,
     tracks: &mut [Track],
     index: &[(u32, usize)],
-    other: &mut Vec<(FourCc, Extent)>,
+    x: &mut Loose<'_>,
 ) -> Result<(), Error> {
     // Like ffmpeg, the `tfhd` need not be first: other boxes may come before it (they are kept
     // raw below). A `tfdt` or `trun` before it is malformed, and a `traf` without `tfhd` is kept
@@ -286,11 +294,11 @@ fn parse_traf(
                 break;
             }
             b"tfdt" | b"trun" => return Err(Error::Malformed("traf")),
-            _ => {}
+            _ => note_frag(ctx, &c, 2, x.meta)?,
         }
     }
     let Some(first) = first else {
-        return keep(ctx.budget, other, h);
+        return keep(ctx.budget, x.other, h);
     };
     let tf = parse_tfhd(ctx.slice(first.payload())?)?;
     let at = index.partition_point(|&(id, _)| id < tf.id);
@@ -299,11 +307,11 @@ fn parse_traf(
         .filter(|&&(id, _)| id == tf.id)
         .and_then(|&(_, i)| tracks.get_mut(i));
     let Some(t) = found else {
-        return keep(ctx.budget, other, h);
+        return keep_whole(ctx, h, &mut boxes, x);
     };
     // A track without `trex` has no defaults: its `traf` is kept whole, as for an unknown track.
     let Some(trex) = t.trex else {
-        return keep(ctx.budget, other, h);
+        return keep_whole(ctx, h, &mut boxes, x);
     };
     let desc = tf.desc.unwrap_or(trex.desc);
     let known = usize::try_from(desc)
@@ -353,10 +361,27 @@ fn parse_traf(
                     ran = true;
                 }
             }
-            _ => keep(ctx.budget, &mut t.other_boxes, &c)?,
+            _ => {
+                keep(ctx.budget, &mut t.other_boxes, &c)?;
+                note_frag(ctx, &c, 2, x.meta)?;
+            }
         }
     }
     Ok(())
+}
+
+/// A `traf` kept whole in `other`: the children after its `tfhd` (`boxes` is past it) are only
+/// scanned for `meta`.
+fn keep_whole(
+    ctx: &Ctx<'_>,
+    h: &BoxHeader,
+    boxes: &mut Boxes<'_, '_>,
+    x: &mut Loose<'_>,
+) -> Result<(), Error> {
+    while let Some(c) = boxes.next_box()? {
+        note_frag(ctx, &c, 2, x.meta)?;
+    }
+    keep(ctx.budget, x.other, h)
 }
 
 /// (id, index) of every track sorted by id then index, charged to the budget: `parse_traf` finds
@@ -377,14 +402,15 @@ pub(super) fn index_bytes(n: usize) -> usize {
 }
 
 /// `moof` (depth 0 box): every `traf` adds runs to its track; the other children are appended to
-/// `other`. A `moof` in a file whose `moov` has no `mvex` is `Malformed("mvex")`.
+/// `x.other`; its `meta` boxes (and those of its `traf` boxes) are scanned into `x.meta`. A
+/// `moof` in a file whose `moov` has no `mvex` is `Malformed("mvex")`.
 pub(super) fn parse_moof(
     ctx: &Ctx<'_>,
     h: &BoxHeader,
     fragmented: bool,
     tracks: &mut [Track],
     index: &[(u32, usize)],
-    other: &mut Vec<(FourCc, Extent)>,
+    x: &mut Loose<'_>,
 ) -> Result<(), Error> {
     if !fragmented {
         return Err(Error::Malformed("mvex"));
@@ -393,9 +419,10 @@ pub(super) fn parse_moof(
     let mut boxes = Boxes::new(ctx, h.payload(), 1, false)?;
     while let Some(c) = boxes.next_box()? {
         if &c.kind.0 == b"traf" {
-            parse_traf(ctx, &c, h.start, &mut implicit, tracks, index, other)?;
+            parse_traf(ctx, &c, h.start, &mut implicit, tracks, index, x)?;
         } else {
-            keep(ctx.budget, other, &c)?;
+            keep(ctx.budget, x.other, &c)?;
+            note_frag(ctx, &c, 1, x.meta)?;
         }
     }
     Ok(())
