@@ -391,6 +391,7 @@ let first = track.sync_samples(std::io::Cursor::new(&file[..]), 3, &limits, &can
 ```
 src/movie/
   entry.rs    VideoEntry, Colr, Pasp, Mdcv, Clli, Amve, Btrt, Fiel, RawBox, ChildCounts: the typed children of a video sample entry
+  raw.rs      RawBoxes, MetaBox, Tapt, ApertureDim: udta/meta/uuid/tref/tapt per level and the meta scan; BoxFacts, Movie::facts, children()
   mod.rs      Movie, Track, SampleEntry, Edit, Sample, parse_movie, read_movie, the moov/trak/mdia/minf/stbl/stsd parse
   stbl.rs     table headers: version, count, byte range, count checked against the payload
   frag.rs     trex, tfhd, tfdt, trun: one record per run, kept as ranges
@@ -408,13 +409,21 @@ pub struct Movie {
     pub timescale: u32, pub duration: u64,   // mvhd (v0 fields widened); 0 without mvhd
     pub tracks: Vec<Track>,                  // trak order
     pub fragmented: bool,                    // moov has mvex
-    pub other_boxes: Vec<(FourCc, Extent)>,  // every top-level box and moov child not parsed, whole box, file order
+    pub other_boxes: Vec<(FourCc, Extent)>,  // every top-level box and moov child not parsed, whole box, file order; moof children last
     pub stats: Stats,
+    pub fragment_other_from: usize,          // index in other_boxes where the moof children start
+    pub top: RawBoxes, pub moov: RawBoxes,   // udta/meta/uuid extents of the file and of moov (docs/movie-boxes.md)
+    pub frag_meta: Vec<MetaBox>,             // meta of every moof and traf
+    pub tail: Option<Extent>,                // bytes after the last complete top-level box; None when the boxes tile the file
 }
 impl Movie {
     pub fn track(&self, id: u32) -> Option<&Track>;
     pub fn video_track(&self) -> Option<&Track>; // first trak whose handler is `vide` or `pict`
+    pub fn facts(&self, rebuilt: &[FourCc]) -> Result<BoxFacts, Error>; // video_tracks, emsg, prft, meta_file_offset, tail, raw_bytes
 }
+/// The boxes in the payload of `within` (meta FullBox word, the 78 fixed bytes of a video sample entry skipped), whole-box extents.
+pub fn children<R: Read + Seek>(r: R, within: Extent, limits: &Limits, cancel: &AtomicBool)
+    -> Result<Vec<(FourCc, Extent)>, Error>;
 
 pub struct Track {
     pub id: u32, pub flags: u32,             // tkhd track_ID, tkhd flags
@@ -427,7 +436,10 @@ pub struct Track {
     pub edits: Vec<Edit>,                    // elst entries, empty without elst
     pub sample_count: u64,                   // stsz/stz2 count + every fragment run count
     pub tables: Vec<(FourCc, Extent)>,       // the parsed stbl tables, whole box (stts ctts stss stsc stsz stz2 stco co64)
-    pub other_boxes: Vec<(FourCc, Extent)>,  // every box under trak not parsed, whole box
+    pub other_boxes: Vec<(FourCc, Extent)>,  // every box under trak not parsed, whole box; traf children last
+    pub fragment_other_from: usize,          // index in other_boxes where the traf children start
+    pub hdlr: Extent,                        // the whole mdia/hdlr box
+    pub raw: RawBoxes,                       // udta, meta, uuid, tref, tapt of the trak
     /* private: table ranges and counts */
 }
 pub struct SampleEntry {
@@ -604,7 +616,7 @@ Tables are not decoded into Vecs. At parse time each table's FullBox version and
 
 ### Sample-entry children and raw metadata boxes
 
-The typed children of a video sample entry (`colr` nclx/nclc, `pasp`, `clap`, `mdcv`, `clli`, `amve`, `btrt`, `fiel`, `dvcC`/`dvvC` raw), per-type child counts for unlisted-child detection, the raw extents of `udta`, `meta` (`keys`, `ilst`), `uuid`, `tref` and `tapt` at file, `moov` and `trak` level, and `Movie::facts` are specified in docs/movie-boxes.md. isobmff-rs reports facts; the caller decides what is allowed.
+The typed children of a video sample entry (`colr` nclx/nclc, `pasp`, `clap`, `mdcv`, `clli`, `amve`, `btrt`, `fiel`, `dvcC`/`dvvC` raw), per-type child counts for unlisted-child detection, the raw extents of `udta`, `meta` (`keys`, `ilst`), `uuid`, `tref` and `tapt` at file, `moov` and `trak` level, and `Movie::facts` (`BoxFacts`: video tracks, `emsg`/`prft`, the `meta` file-offset fact, `tail`, and `raw_bytes`, the checked sum of the boxes a copier writes raw) with the free function `children` (one level of any extent, for `moov/udta/meta/ilst` or a video sample entry) are specified in docs/movie-boxes.md. isobmff-rs reports facts; the caller decides what is allowed.
 
 ## Limits
 
@@ -613,7 +625,7 @@ variant: `Error::LimitExceeded(Limit::X)`.
 
 | Field | Default | Counts | libheif 1.23.7 default |
 |---|---|---|---|
-| `max_alloc` | 256 MiB | peak bytes of every input-sized allocation of one call (items, properties, references, extents, the `read` copy of `meta`, metadata copies; for MP4/MOV the `read_movie` copies of `moov` and `moof`, tracks, entries, fragment runs, the walk windows and the `sync_samples` Vec) | max_total_memory 4 GiB |
+| `max_alloc` | 256 MiB | peak bytes of every input-sized allocation of one call (items, properties, references, extents, the `read` copy of `meta`, metadata copies; for MP4/MOV the `read_movie` copies of `moov`, `moof` and each top-level `meta`/`udta`, tracks, entries, fragment runs, the `RawBoxes` and `MetaBox` lists, the result of `children`, the walk windows and the `sync_samples` Vec) | max_total_memory 4 GiB |
 | `max_threads` | `available_parallelism()` | never spawns; field kept for the shared `Limits` shape | - |
 | `max_boxes` | 1 000 000 | boxes visited in one call, all levels | max_children_per_box 100 (per box) |
 | `max_depth` | 32 | box nesting depth (top level = 0) | - |
@@ -623,7 +635,7 @@ variant: `Error::LimitExceeded(Limit::X)`.
 | `max_extents` | 1 000 000 | iloc extents, all items together; also the work of resolving construction method 2 (its extents, the source extents it visits and every `iref` entry scanned for an `iloc` reference) | max_iloc_extents_per_item 32 |
 | `max_grid_tiles` | 65 536 | rows x columns of one grid; inputs of one iovl | max_number_of_tiles 4096 x 4096 |
 | `max_pixels` | 1 << 30 (32768 x 32768) | ispe width x height, grid and iovl output width x height | max_image_size_pixels 32768 x 32768 |
-| `max_meta_bytes` | 64 MiB | size of the `meta` or `mini` box that `read` copies | - |
+| `max_meta_bytes` | 64 MiB | size of the `meta` or `mini` box that `read` copies, and of each top-level `meta` or `udta` box that `read_movie` copies to scan | - |
 | `max_metadata_bytes` | 64 MiB | one Exif or XMP item (bytes) that `metadata()` returns | max_memory_block_size 4 GiB |
 | `max_moov_bytes` | 64 MiB | size of the `moov` box, of each `moof` box (and of the `ftyp` payload) that `read_movie` copies | - |
 
@@ -656,12 +668,12 @@ fix the rule, not the oracle.
 `#[doc(hidden)] pub mod __fuzz` exposes one function per parser, each `fn(&[u8], &Limits) ->
 Result<(), Error>` on a raw payload (a cancel flag that is never set is made inside):
 `boxes` (walk every box to `max_depth`, recursing into every child that parses as a box list),
-`iloc`, `iinf`, `iref`, `ipma`, `ipco` (every property parser), `grid`, `iovl`, `tmap`, `ftyp`, `mini` (the payload of a `mini` box, then the graph built from it and every item looked at; the `ftyp` minor version is `avif` for an even length and `heic` for an odd one) and `movie` (a whole file).
+`iloc`, `iinf`, `iref`, `ipma`, `ipco` (every property parser), `grid`, `iovl`, `tmap`, `ftyp`, `mini` (the payload of a `mini` box, then the graph built from it and every item looked at; the `ftyp` minor version is `avif` for an even length and `heic` for an odd one), `entry` (a visual sample-entry payload), `meta` (a `meta` payload under a `trak`) and `movie` (a whole file).
 The fuzz crate (tests/fuzz) has the targets `parse` (whole file + every graph call + metadata),
 `read` (`read` over a `Cursor` equals `parse`), `boxes`, `iloc`, `iinf`, `iref`, `ipma`, `ipco`,
 `derived` (grid + iovl), `tmap`, `mini`, `movie` (whole file: `parse_movie` and every walk of every track),
-`movie_read` (`read_movie` over a `Cursor` equals `parse_movie`, same first samples), `transform` (`apply_transforms` on small random planes; the output size equals `transformed_size`). A target's input is
-the payload as is, except `parse`, `read`, `movie` and `movie_read`, which take a whole file.
+`movie_read` (`read_movie` over a `Cursor` equals `parse_movie`, same first samples), `movie_entry` (a visual sample-entry payload; the child counts sum to the children walked), `movie_meta` (a `meta` payload under a `trak`), `transform` (`apply_transforms` on small random planes; the output size equals `transformed_size`). A target's input is
+the payload as is, except `parse`, `read`, `movie` and `movie_read`, which take a whole file. `movie` also calls `Movie::facts` and `children` on every raw extent and sample entry.
 
 ## Oracles and parity
 

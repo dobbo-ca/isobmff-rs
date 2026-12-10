@@ -3,9 +3,15 @@
 //! extents are the product; only `meta` (its `hdlr`, `keys`, `ilst` and the file-offset fact of
 //! its `iloc`) and `tapt` are read, and nothing here fails a file for what is in them.
 
-use super::{handler, push, whole};
-use crate::boxes::{BoxHeader, Boxes, Ctx, Cur, be32, count_children, full_header};
-use crate::{Error, Extent, FourCc};
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::AtomicBool;
+
+use super::{Movie, handler, push, whole};
+use crate::boxes::{
+    BoxHeader, Boxes, Ctx, Cur, Src, be32, count_children, decode_header, full_header,
+};
+use crate::budget::Budget;
+use crate::{Error, Extent, FourCc, Limits, io_err, read_at};
 
 /// The raw boxes of one level: the file (top-level boxes), `moov` (its children) or one `trak`.
 /// Extents are whole boxes (header included), absolute file offsets, in file order.
@@ -293,4 +299,208 @@ fn dims(bytes: &[u8]) -> Option<(u8, u32, u32, u32)> {
         be32(bytes, 4)?,
         be32(bytes, 8)?,
     ))
+}
+
+/// What a copier needs to know about the boxes of a movie before it decides what to rewrite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoxFacts {
+    /// Tracks whose handler is `vide`.
+    pub video_tracks: u32,
+    /// Top-level `emsg` boxes, before and after `moov`.
+    pub emsg: u32,
+    /// Top-level `prft` boxes, before and after `moov`.
+    pub prft: u32,
+    /// Over every scanned [`MetaBox`] (file, `moov`, `trak`, `moof`, `traf` and their `udta`):
+    /// `Some(true)` if any is `Some(true)`, else `None` if any is `None`, else `Some(false)`.
+    pub meta_file_offset: Option<bool>,
+    /// [`Movie::tail`].
+    pub tail: Option<Extent>,
+    /// The bytes of the boxes a copier writes raw: see [`Movie::facts`].
+    pub raw_bytes: u64,
+}
+
+impl Movie {
+    /// The facts an allow-list reads. `rebuilt` is the box types the caller writes itself
+    /// (`mdat free skip wide pnot mvex sidx styp mfra mfro ssix` and the track tables): they are
+    /// left out of `raw_bytes`, which is the sum of the whole-box lengths of
+    ///
+    /// - every box of `other_boxes` before `fragment_other_from`, and of every
+    ///   `Track::other_boxes` before its `fragment_other_from` (`traf` children never count),
+    /// - the `range` of every sample entry of every track whose handler is not `vide`
+    ///   (skipped when `stsd` is in `rebuilt`), and
+    /// - `Track::hdlr` of every track (skipped when `hdlr` is in `rebuilt`),
+    ///
+    /// whose type is not in `rebuilt`. `emsg` and `prft` count the boxes of those types among
+    /// the boxes before `fragment_other_from`, so a (misplaced) `moov` child of that type counts
+    /// too. The bytes themselves are never read.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed("moov")` when the sum overflows `u64` (a real file cannot reach it).
+    pub fn facts(&self, rebuilt: &[FourCc]) -> Result<BoxFacts, Error> {
+        let count = |kind: &[u8; 4]| {
+            let n = self
+                .other_boxes
+                .get(..self.fragment_other_from)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(k, _)| k.0 == *kind)
+                .count();
+            u32::try_from(n).unwrap_or(u32::MAX)
+        };
+        let video_tracks = self
+            .tracks
+            .iter()
+            .filter(|t| &t.handler.0 == b"vide")
+            .count();
+        let metas = self
+            .top
+            .meta
+            .iter()
+            .chain(&self.moov.meta)
+            .chain(self.tracks.iter().flat_map(|t| &t.raw.meta))
+            .chain(&self.frag_meta);
+        let (mut file, mut unreadable) = (false, false);
+        for m in metas {
+            match m.iloc_file_offset {
+                Some(true) => file = true,
+                Some(false) => {}
+                None => unreadable = true,
+            }
+        }
+        let kept = move |k: &FourCc| !rebuilt.contains(k);
+        let top = self
+            .other_boxes
+            .get(..self.fragment_other_from)
+            .unwrap_or_default()
+            .iter()
+            .filter(move |(k, _)| kept(k))
+            .map(|(_, e)| e.length);
+        let tracks = self.tracks.iter().flat_map(move |t| {
+            let keep_stsd = kept(&FourCc(*b"stsd")) && &t.handler.0 != b"vide";
+            let own = t
+                .other_boxes
+                .get(..t.fragment_other_from)
+                .unwrap_or_default()
+                .iter()
+                .filter(move |(k, _)| kept(k))
+                .map(|(_, e)| e.length);
+            let entries = t
+                .entries
+                .iter()
+                .filter(move |_| keep_stsd)
+                .map(|e| e.range.length);
+            let hdlr = kept(&FourCc(*b"hdlr")).then_some(t.hdlr.length);
+            own.chain(entries).chain(hdlr)
+        });
+        let raw_bytes = top
+            .chain(tracks)
+            .try_fold(0u64, u64::checked_add)
+            .ok_or(Error::Malformed("moov"))?;
+        Ok(BoxFacts {
+            video_tracks: u32::try_from(video_tracks).unwrap_or(u32::MAX),
+            emsg: count(b"emsg"),
+            prft: count(b"prft"),
+            meta_file_offset: if file {
+                Some(true)
+            } else if unreadable {
+                None
+            } else {
+                Some(false)
+            },
+            tail: self.tail,
+            raw_bytes,
+        })
+    }
+}
+
+/// The visual sample-entry types whose children [`children`] reads after the 78 fixed bytes.
+const VISUAL_ENTRIES: [[u8; 4]; 50] = [
+    *b"avc1", *b"avc2", *b"avc3", *b"avc4", *b"hvc1", *b"hev1", *b"av01", *b"vvc1", *b"vvi1",
+    *b"dvh1", *b"dvhe", *b"dvav", *b"dva1", *b"dav1", *b"mp4v", *b"encv", *b"resv", *b"apch",
+    *b"apcn", *b"apcs", *b"apco", *b"ap4h", *b"ap4x", *b"jpeg", *b"mjp2", *b"s263", *b"vp08",
+    *b"vp09", *b"VP80", *b"VP90", *b"aprn", *b"aprh", *b"apv1", *b"hvc2", *b"hev2", *b"lhv1",
+    *b"lhe1", *b"avs3", *b"uncv", *b"mjpa", *b"mjpb", *b"dvc ", *b"dvcp", *b"raw ", *b"2vuy",
+    *b"v210", *b"h263", *b"H263", *b"AVdn", *b"xdvc",
+];
+
+/// The boxes in the payload of `within`, a whole box of the file: type and whole-box extent, in
+/// file order. The payload starts after the header and, for `meta`, after the FullBox word by
+/// the rule of [`MetaForm`]: a `meta` of form `Unknown` lists nothing. For a visual sample entry
+/// (`SampleEntry::range` of a `vide` track; the type is one of `avc1 hvc1 hev1 av01 vvc1 mp4v
+/// encv` and the other common video entry types) it starts after the 78 bytes of `SampleEntry`
+/// and `VisualSampleEntry` fields, so the list is what `ChildCounts` counts. A video entry type
+/// that is not on that list is walked from its payload and returns a wrong list (one bogus child
+/// or an error), not the `ChildCounts` children. A 4-byte zero after
+/// the children (the QuickTime `udta` terminator) ends the walk without an error.
+///
+/// Limits enforced: `max_boxes` and `max_alloc` (the result is charged); the cancel flag every
+/// 1024 boxes.
+///
+/// # Errors
+///
+/// [`Error::Truncated`] when `within` is not inside the file; [`Error::Malformed`] for a box
+/// header that does not fit (or an entry shorter than its fixed fields); [`Error::LimitExceeded`];
+/// [`Error::OutOfMemory`]; [`Error::Cancelled`]; [`Error::Io`].
+pub fn children<R: Read + Seek>(
+    mut r: R,
+    within: Extent,
+    limits: &Limits,
+    cancel: &AtomicBool,
+) -> Result<Vec<(FourCc, Extent)>, Error> {
+    let budget = Budget::new(limits, cancel);
+    budget.check_cancel()?;
+    let file_len = r.seek(SeekFrom::End(0)).map_err(io_err)?;
+    let end = within
+        .end()
+        .filter(|&e| e <= file_len)
+        .ok_or(Error::Truncated)?;
+    let none = Src {
+        bytes: &[],
+        base: 0,
+        file_len,
+    };
+    let walk = Ctx::new(&none, &budget, limits);
+    let h = header_at(&mut r, within.offset, end)?;
+    let p = h.payload();
+    let (mut pos, mut plain) = (p.start, false);
+    if &h.kind.0 == b"meta" {
+        let mut word = [0u8; 4];
+        if p.end.saturating_sub(p.start) < 4 {
+            return Ok(Vec::new());
+        }
+        read_at(&mut r, p.start, &mut word)?;
+        match u32::from_be_bytes(word) {
+            0 => pos = p.start.saturating_add(4),
+            n if n >= 8 && u64::from(n) <= p.end.saturating_sub(p.start) => plain = true,
+            _ => return Ok(Vec::new()),
+        }
+    } else if VISUAL_ENTRIES.contains(&h.kind.0) {
+        pos = pos
+            .checked_add(78)
+            .filter(|&s| s <= p.end)
+            .ok_or(Error::Malformed("stsd"))?;
+    }
+    let mut out = Vec::new();
+    // The plain form holds only when its children tile the payload (as in the scan).
+    while pos < p.end && (plain || p.end.saturating_sub(pos) >= 8) {
+        walk.tick()?;
+        let c = match header_at(&mut r, pos, p.end) {
+            Ok(c) => c,
+            Err(Error::Malformed(_) | Error::Truncated) if plain => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        push(&budget, &mut out, (c.kind, whole(&c)))?;
+        pos = c.end;
+    }
+    Ok(out)
+}
+
+/// The header of the box at `pos`, which must end by `end`.
+fn header_at<R: Read + Seek>(r: &mut R, pos: u64, end: u64) -> Result<BoxHeader, Error> {
+    let avail = usize::try_from(end.saturating_sub(pos).min(32)).unwrap_or(32);
+    let mut head = [0u8; 32];
+    let buf = head.get_mut(..avail).ok_or(Error::Truncated)?;
+    read_at(r, pos, buf)?;
+    decode_header(buf, pos, end, false)
 }

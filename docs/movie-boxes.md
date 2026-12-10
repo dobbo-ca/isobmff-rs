@@ -201,7 +201,7 @@ impl Movie {
 }
 pub struct BoxFacts {
     pub video_tracks: u32,        // tracks with handler `vide`
-    pub emsg: u32, pub prft: u32, // top-level boxes of those types (before and after `moov`)
+    pub emsg: u32, pub prft: u32, // boxes of those types in the top-level scan (before and after `moov`); a misplaced `moov` child of that type counts too
     pub meta_file_offset: Option<bool>, // over every scanned MetaBox (file, moov, trak, moof, traf, and their udta):
                                         // Some(true) if any is Some(true); else None if any is None; else Some(false)
     pub tail: Option<Extent>,     // Movie::tail, repeated so the allow-list reads one struct
@@ -232,9 +232,13 @@ pub fn children<R: Read + Seek>(r: R, within: Extent, limits: &Limits, cancel: &
 rule; a `meta` of form `Unknown` lists nothing; a video sample entry, `SampleEntry::range` of a track
 whose handler is `vide`, skips the 78 bytes of SampleEntry and VisualSampleEntry fields after the header,
 14496-12 12.1.3, so the list is the children that `ChildCounts` counts, in file order); it must lie in the
-file (else `Truncated`). A checker that walks the same bytes with its own reader can compare its list
+file (else `Truncated`). `children` has no `Movie`, so it knows a video sample entry by its box type (a fixed list:
+`avc1`-`avc4`, `hvc1`, `hev1`, `av01`, `vvc1`, `vvi1`, `dvh1`, `dvhe`, `dvav`, `dva1`, `dav1`, `mp4v`, `encv`, `resv`, the ProRes
+types, `jpeg`, `mjp2`, `s263`, `vp08`, `vp09`, `VP80`, `VP90`, `aprn`, `aprh`, `apv1`, `hvc2`, `hev2`, `lhv1`, `lhe1`, `avs3`, `uncv`, `mjpa`, `mjpb`, `dvc `, `dvcp`, `raw `,
+`2vuy`, `v210`, `h263`, `H263`, `AVdn`, `xdvc`); a video entry of a type not on the list is walked from its payload and returns a wrong list
+(one bogus child, or an error), not the `ChildCounts` children. A checker that walks the same bytes with its own reader can compare its list
 (types, order, extents) with this one. The walk uses
-`lenient_tail`: a trailing 4-byte zero (the QuickTime `udta` terminator) ends it without error. Headers are read 16 bytes at a time; the Vec is charged;
+`lenient_tail`: a trailing 4-byte zero (the QuickTime `udta` terminator) ends it without error. Headers are read up to 32 bytes at a time (so a `uuid` header decodes); the Vec is charged;
 `max_boxes` and cancel apply.
 
 ## Limits, arithmetic, cancel

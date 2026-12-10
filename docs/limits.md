@@ -7,7 +7,7 @@ before they happen (`Budget::vec`).
 
 | Field | Default | Counts | libheif 1.23.7 default |
 |---|---|---|---|
-| `max_alloc` | 256 MiB | peak bytes of every input-sized allocation of one call | max_total_memory 4 GiB |
+| `max_alloc` | 256 MiB | peak bytes of every input-sized allocation of one call (for MP4/MOV also the raw-box lists of `RawBoxes`/`MetaBox`/`Tapt` and the result of `children`) | max_total_memory 4 GiB |
 | `max_threads` | `available_parallelism()` | never spawns (docs/threading.md) | - |
 | `max_boxes` | 1 000 000 | boxes visited in one call, all levels | max_children_per_box 100 (per box) |
 | `max_depth` | 32 | box nesting depth, top level = 0 | - |
