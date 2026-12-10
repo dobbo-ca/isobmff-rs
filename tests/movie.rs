@@ -907,10 +907,10 @@ fn tfdt_versions_and_continuation() {
     let s = samples(&m.tracks[0], &f);
     assert_eq!(spans(&s), [(d, 4), (d + 4, 4), (d + 8, 4)]);
     assert_eq!(s.iter().map(|s| s.dts).collect::<Vec<_>>(), [777, 787, 797]);
-    // Version 1 above i64::MAX is malformed.
+    // Version 1 above i64::MAX is unsupported timing.
     for t in [u64::MAX, 1 << 63] {
         let f = one_moof(vec![traf(&[tfhd(1, 0x2_0000, &[]), tfdt(1, t)])]);
-        assert_eq!(parse_err(&f), Error::Malformed("tfdt"));
+        assert_eq!(parse_err(&f), Error::Unsupported("timing"));
     }
     // So is a run whose end passes i64::MAX.
     let f = one_moof(vec![traf(&[
@@ -918,7 +918,7 @@ fn tfdt_versions_and_continuation() {
         tfdt(1, i64::MAX as u64),
         trun(0, 0x1, 1, &[0], &[]),
     ])]);
-    assert_eq!(parse_err(&f), Error::Malformed("trun"));
+    assert_eq!(parse_err(&f), Error::Unsupported("timing"));
 }
 
 #[test]

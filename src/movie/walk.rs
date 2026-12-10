@@ -141,7 +141,7 @@ impl<'a> Time<'a> {
                 .checked_mul(self.delta)
                 .and_then(|x| self.dts.checked_add(x))
                 .filter(|&x| i64::try_from(x).is_ok())
-                .ok_or(BAD)?;
+                .ok_or(TIMING)?;
             self.dts = total;
             self.first = end;
             if self.next < self.count {
@@ -156,12 +156,12 @@ impl<'a> Time<'a> {
                 return Err(BAD);
             }
         }
-        let v = n
-            .checked_sub(self.first)
-            .and_then(|k| k.checked_mul(self.delta))
+        let k = n.checked_sub(self.first).ok_or(BAD)?;
+        let v = k
+            .checked_mul(self.delta)
             .and_then(|x| self.dts.checked_add(x))
-            .ok_or(BAD)?;
-        i64::try_from(v).map_err(|_| BAD)
+            .ok_or(TIMING)?;
+        i64::try_from(v).map_err(|_| TIMING)
     }
 }
 
@@ -736,7 +736,7 @@ impl<'a> Walk<'a> {
             flags: Some(flags),
         };
         self.off = end;
-        self.fdts = self.fdts.checked_add(i64::from(dur)).ok_or(BAD)?;
+        self.fdts = self.fdts.checked_add(i64::from(dur)).ok_or(TIMING)?;
         self.k = self.k.saturating_add(1);
         self.fnext = self.fnext.saturating_add(1);
         Ok(s)
@@ -787,6 +787,101 @@ impl<R: Read + Seek> Iterator for Samples<'_, R> {
     }
 }
 
+/// How many samples may present before a sample that was decoded after them.
+const REORDER: usize = 16;
+const TIMING: Error = Error::Unsupported("timing");
+
+/// The samples of a track in presentation order (see [`Track::presentation`]). The first `Err`
+/// ends it.
+pub struct Presentation<'a, R> {
+    inner: Samples<'a, R>,
+    timescale: u32,
+    /// The first `len` slots hold the pending samples with their presentation times.
+    pend: [Option<(i64, Sample)>; REORDER + 1],
+    len: usize,
+    /// The presentation time of the last sample given out.
+    last: Option<i64>,
+    started: bool,
+    drained: bool,
+    done: bool,
+}
+
+impl<R> Presentation<'_, R> {
+    fn fail(&mut self, e: Error) -> Option<Result<Sample, Error>> {
+        self.done = true;
+        Some(Err(e))
+    }
+
+    /// Takes the pending sample with the least (pts, number) out of the window.
+    fn pop(&mut self) -> Option<(i64, Sample)> {
+        let i = self
+            .pend
+            .iter()
+            .take(self.len)
+            .enumerate()
+            .min_by_key(|(_, e)| e.map(|(p, s)| (p, s.number)))?
+            .0;
+        self.len = self.len.saturating_sub(1);
+        let out = self.pend.get_mut(i)?.take();
+        let moved = self.pend.get_mut(self.len).and_then(Option::take);
+        if let Some(slot) = self.pend.get_mut(i) {
+            *slot = moved;
+        }
+        out
+    }
+
+    fn give(&mut self, e: (i64, Sample)) -> Option<Result<Sample, Error>> {
+        self.last = Some(e.0);
+        Some(Ok(e.1))
+    }
+}
+
+impl<R: Read + Seek> Iterator for Presentation<'_, R> {
+    type Item = Result<Sample, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        if !self.started {
+            self.started = true;
+            if self.timescale == 0 {
+                return self.fail(TIMING);
+            }
+        }
+        while !self.drained {
+            match self.inner.next() {
+                Some(Ok(s)) => {
+                    let Some(p) = s.dts.checked_add(i64::from(s.cto)) else {
+                        return self.fail(TIMING);
+                    };
+                    if self.last.is_some_and(|l| p < l) {
+                        return self.fail(TIMING);
+                    }
+                    if let Some(slot) = self.pend.get_mut(self.len) {
+                        *slot = Some((p, s));
+                        self.len = self.len.saturating_add(1);
+                    }
+                    if self.len > REORDER
+                        && let Some(e) = self.pop()
+                    {
+                        return self.give(e);
+                    }
+                }
+                Some(Err(e)) => return self.fail(e),
+                None => self.drained = true,
+            }
+        }
+        match self.pop() {
+            Some(e) => self.give(e),
+            None => {
+                self.done = true;
+                None
+            }
+        }
+    }
+}
+
 impl Track {
     /// The samples of the track in decode order, with their file ranges, decode and composition
     /// times and sync flags. `r` reads the same file that the track was parsed from; the walk
@@ -798,7 +893,8 @@ impl Track {
     /// Each item is an `Err` on a bad table ([`Error::Malformed`]), a sample past the end of the
     /// file ([`Error::Truncated`]), a sample number above twice the file length (overlapping
     /// samples: [`Error::Malformed`] `stsz` or `trun`), an external data reference
-    /// ([`Error::Unsupported`]), a reader error, or a limit.
+    /// ([`Error::Unsupported`]), a decode time that does not fit `i64` ([`Error::Unsupported`]
+    /// `timing`), a reader error, or a limit.
     pub fn samples<'a, R: Read + Seek>(
         &'a self,
         r: R,
@@ -816,14 +912,48 @@ impl Track {
         }
     }
 
+    /// The samples of the track in presentation order: sorted by [`Sample::pts`] (decode time plus
+    /// composition offset, added with checked arithmetic), equal times in decode order. It yields
+    /// every sample that [`samples`](Self::samples) does, moov samples then fragment samples.
+    /// Memory is constant: a window of 17 samples is kept, so a sample may present before at
+    /// most 16 samples that were decoded before it. The first error ends the iteration.
+    /// Limits and cancel are those of [`samples`](Self::samples); this adds no allocation.
+    ///
+    /// N = 0 handling, edit lists and the end of the source (the `p_end` rule), and durations are
+    /// left to a caller.
+    ///
+    /// # Errors
+    ///
+    /// As [`samples`](Self::samples), and [`Error::Unsupported`] `timing` (the first item, when
+    /// `timescale` is 0; or later, when a decode time plus composition offset leaves `i64`, or a
+    /// sample presents before more than 16 samples decoded before it).
+    pub fn presentation<'a, R: Read + Seek>(
+        &'a self,
+        r: R,
+        limits: &Limits,
+        cancel: &'a AtomicBool,
+    ) -> Presentation<'a, R> {
+        Presentation {
+            inner: self.samples(r, limits, cancel),
+            timescale: self.timescale,
+            pend: [None; REORDER + 1],
+            len: 0,
+            last: None,
+            started: false,
+            drained: false,
+            done: false,
+        }
+    }
+
     /// The first `n` sync samples, in sample order: the samples of `moov` (all of them without
     /// `stss`), then the fragment samples whose flags say sync. Limits: `max_alloc` (the walk
     /// windows, and the result Vec, charged as it grows), cancel as [`samples`](Self::samples).
     ///
     /// # Errors
     ///
-    /// As [`samples`](Self::samples); [`Error::Malformed`] when a scan reaches a sample number
-    /// above twice the file length (overlapping samples); [`Error::LimitExceeded`] for the result.
+    /// As [`samples`](Self::samples), with [`Error::Unsupported`] `timing` for a decode time that
+    /// does not fit `i64`; [`Error::Malformed`] when a scan reaches a sample number above twice
+    /// the file length (overlapping samples); [`Error::LimitExceeded`] for the result.
     pub fn sync_samples<R: Read + Seek>(
         &self,
         mut r: R,

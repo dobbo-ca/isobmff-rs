@@ -395,7 +395,7 @@ src/movie/
   mod.rs      Movie, Track, SampleEntry, Edit, Sample, parse_movie, read_movie, the moov/trak/mdia/minf/stbl/stsd parse
   stbl.rs     table headers: version, count, byte range, count checked against the payload
   frag.rs     trex, tfhd, tfdt, trun: one record per run, kept as ranges
-  walk.rs     the sample walk (moov samples, then fragment runs): Samples, Track::samples, sync_samples, sync_sample_at
+  walk.rs     the sample walk (moov samples, then fragment runs): Samples, Presentation, Track::samples, Track::presentation, sync_samples, sync_sample_at
 ```
 
 ### Entry points and types
@@ -470,6 +470,8 @@ impl Sample { pub fn pts(&self) -> i64 { self.dts.saturating_add(i64::from(self.
 impl Track {
     pub fn samples<'a, R: Read + Seek>(&'a self, r: R, limits: &Limits, cancel: &'a AtomicBool)
         -> Samples<'a, R>;                    // Iterator<Item = Result<Sample, Error>>; None after the first Err
+    pub fn presentation<'a, R: Read + Seek>(&'a self, r: R, limits: &Limits, cancel: &'a AtomicBool)
+        -> Presentation<'a, R>;               // Iterator<Item = Result<Sample, Error>>, sorted by pts
     pub fn sync_samples<R: Read + Seek>(&self, r: R, n: usize, limits: &Limits, cancel: &AtomicBool)
         -> Result<Vec<Sample>, Error>;        // the first n sync samples, by number
     pub fn sync_sample_at<R: Read + Seek>(&self, r: R, t: i64, limits: &Limits, cancel: &AtomicBool)
@@ -561,13 +563,13 @@ Tables are not decoded into Vecs. At parse time each table's FullBox version and
   1. Finish the current chunk.
   2. Skip whole chunks run by run, `q = min(chunks left in run, floor(r / p_j))`.
   3. Add the sizes of the samples of the target chunk that come before s. A constant `sample_size` is multiplied instead.
-- **Arithmetic.** Every sum and product is `u64` `checked_*`. An overflow of an offset is `Malformed("stco")` (`"co64"`), of a time `Malformed("stts")`.
+- **Arithmetic.** Every sum and product is `u64` `checked_*`. An overflow of an offset is `Malformed("stco")` (`"co64"`). A decode time that leaves `i64` (the `stts` sum, a fragment decode time) is `Unsupported("timing")`; a bad `stts` table (no entries for the samples) stays `Malformed("stts")`.
 - **Data references.** A sample whose entry's `data_reference_index` names a `dref` entry without the self-contained flag is `Unsupported("data reference")`, the same rule as iloc. A missing `dref` counts as self-contained.
 - **Description index.** An entry index of 0 or past `Track::entries` is `Malformed("stsc")`.
 - **dts.** `dts(n)` is the sum of the `stts` deltas of samples 1..n-1, as unsigned u32 deltas, skipped run by run.
   - Past the last run, the last delta repeats (ffmpeg does the same).
   - An empty `stts` with samples is `Malformed("stts")`.
-  - A total above `i64::MAX` is `Malformed("stts")`.
+  - A total above `i64::MAX` is `Unsupported("timing")`.
 - **cto.** It comes from the `ctts` runs. Both versions are read as **signed i32**, as ffmpeg and gpac do; this is a deliberate deviation from ISO 14496-12 for v0. Samples past the end of `ctts` get 0.
 - **sync.**
   - No `stss`: every sample is a sync sample.
@@ -579,6 +581,7 @@ Tables are not decoded into Vecs. At parse time each table's FullBox version and
   - It returns the sync sample with the greatest `pts <= t`; ties go to the lowest number.
   - When no sync sample has `pts <= t`, it returns the lowest-numbered sync sample. It returns `None` when the track has no sync sample.
   - It visits every sync sample, because pts is not monotone in sample order.
+- **presentation().** The samples of `samples()` sorted by `pts` (`dts + cto`, added with `i64::checked_add`; equal `pts` keep decode order, so the key is `(pts, number)`). A caller takes it to show or cut by time. It keeps a fixed window of 17 samples (no heap): samples enter in decode order, and whenever 17 are held the least `(pts, number)` is given out; at the end of the walk the rest are given out in order. The reorder depth of a sample is the number of samples decoded before it but presented after it. A depth of at most 16 is accepted. A sample whose `pts` is below that of the last one given out (depth 17 or more) is `Unsupported("timing")`, and so is a `pts` outside `i64`, and a track whose `timescale` is 0 (checked first, before anything else, so the first item is that `Err` even for a track with no samples). Any `Err` of the underlying walk is passed through; the first `Err` ends the iteration, and the samples still held are dropped. Limits and cancel are those of `samples()` (the window needs no allocation). N = 0 handling, edit lists and the end of the source (the `p_end` rule), and durations are not handled here: a caller does them.
 - **Edit lists** are exposed as `Track::edits` only. No pts is shifted by the edit list. A caller who needs presentation times applies the single-edit shift itself: `pts + rescale(empty edits) - media_time`. That shift is what ffmpeg's `-advanced_editlist 0` applies, so it can be gated later if a consumer needs it.
 
 ### read_movie
@@ -592,7 +595,7 @@ Tables are not decoded into Vecs. At parse time each table's FullBox version and
 
 `max_moov_bytes` (64 MiB; `Limit::MoovBytes`, class `limit-moov-bytes`) caps the `moov` box, and each `moof` box, that `read_movie` copies. The 64 MiB default is an estimate: a 2-hour 60 fps file with B-frames and AAC has about 10 MB of `moov`. The existing limits also apply: `max_boxes` and `max_depth` to the `moov` walk, `max_properties` to the children of sample entries (all entries together), `max_alloc` to tracks, entries, properties, edits, `other_boxes`, the `dref` flags, the `trex` list, the `moof` headers, the fragment runs, the walk windows and the `sync_samples` Vec (the growing Vecs use the doubling-charged pattern of `meta/mod.rs`), and the cancel flag to boxes and walks. A walk allocates nothing whose size comes from the input; its time is bounded by the table bytes in the file, `sample_count` and the cancel flag. Chunk offsets may repeat and fragment runs may overlap, so the file size does not bound the samples; `sync_sample_at` (the `moov` loop without `stss`, and the fragment loop) and the same two loops of `sync_samples` stop with `Malformed("stsz")` or `Malformed("trun")` at a sample number above twice the file length, and so does the `samples()` iterator (its first `Err` ends it). The bound is twice the length because a 4-bit `stz2` field (half a byte) is the cheapest sample a non-overlapping file can have; a constant-size `stsz` that counts decoded audio samples (QuickTime v1 sound) can exceed it and is rejected too.
 
-`Error::NoMoov` is new. Tokens used with `Malformed`: `moov mvhd tkhd mdhd hdlr mdia minf stbl stsd stts ctts stss stsc stsz stz2 stco co64 elst dref mvex trex traf tfhd tfdt trun`. `Unsupported`: `cmov`, `data reference`. A sample past the end of the file is `Truncated`.
+`Error::NoMoov` is new. Tokens used with `Malformed`: `moov mvhd tkhd mdhd hdlr mdia minf stbl stsd stts ctts stss stsc stsz stz2 stco co64 elst dref mvex trex traf tfhd tfdt trun`. `Unsupported`: `cmov`, `data reference`, `timing` (a decode time outside `i64`, a `timescale` of 0 or a reorder depth past 16, see `presentation()`). A sample past the end of the file is `Truncated`.
 
 ### Fragmented MP4
 
@@ -601,13 +604,13 @@ Tables are not decoded into Vecs. At parse time each table's FullBox version and
 - **Precondition.** A `moof` when `moov` has no `mvex` is `Malformed("mvex")`.
 - **trex.** One per track id, read from the `trex` children of `mvex`; `mvex` itself stays in `Movie::other_boxes`. A duplicate is `Malformed("trex")`. A `traf` of a track in `moov` that has no `trex` is kept whole in `Movie::other_boxes`, like a `traf` of an unknown track (ffmpeg skips the `tfhd` with the warning "could not find corresponding trex", and its `trun` then fails or is added to the previous `traf` of the `moof`: a known difference, docs/parity.md), and adds no samples. A `trex` of an unknown track is ignored.
 - **moof.** Children other than `traf` (`mfhd`, `pssh`, ...) go to `Movie::other_boxes`, after the boxes of the top-level walk.
-- **traf.** Other boxes may come before the `tfhd` (as in ffmpeg) and go to the track's `other_boxes`; only a `tfdt` or `trun` before it is `Malformed("traf")`. A `traf` with no `tfhd` and no `tfdt` or `trun` is kept whole in `Movie::other_boxes`. The track id of the `tfhd` is not 0 (`Malformed("tfhd")`). A `traf` of a track id that is not in `moov`, or of a track without `trex`, is kept whole in `Movie::other_boxes` and is not used. `tfdt` (v0 u32, v1 u64, above `i64::MAX` is `Malformed("tfdt")`) applies to the first run of the `traf` when it comes before that run. Each `trun` is a run. Other children go to the `other_boxes` of the track.
+- **traf.** Other boxes may come before the `tfhd` (as in ffmpeg) and go to the track's `other_boxes`; only a `tfdt` or `trun` before it is `Malformed("traf")`. A `traf` with no `tfhd` and no `tfdt` or `trun` is kept whole in `Movie::other_boxes`. The track id of the `tfhd` is not 0 (`Malformed("tfhd")`). A `traf` of a track id that is not in `moov`, or of a track without `trex`, is kept whole in `Movie::other_boxes` and is not used. `tfdt` (v0 u32, v1 u64, above `i64::MAX` is `Unsupported("timing")`) applies to the first run of the `traf` when it comes before that run. Each `trun` is a run. Other children go to the `other_boxes` of the track.
 - **tfhd flags.** `0x01` base_data_offset (u64), `0x02` sample description index, `0x08` default duration, `0x10` default size, `0x20` default flags, `0x020000` default-base-is-moof. The description index (tfhd, else trex) must be in `1..=entries` (else `Malformed("tfhd")`).
 - **Base offset.** The explicit base when present. Else the `moof` start with default-base-is-moof. Else where the data of the last run of this `moof` ended (the `moof` start before any run), as ffmpeg does (`implicit_offset`, `mov.c:1435`, `5288`).
 - **Run start.** `base + data_offset` (i32, checked: overflow is `Malformed("trun")`) when trun flag `0x01` is set, else the end of the previous run of this `traf` (the base for the first run). ffmpeg restarts at the base for every `trun` without data_offset, so a `traf` with several such runs differs (a known difference, docs/parity.md).
 - **trun.** v0 and v1. Flags: `0x01` data_offset, `0x04` first_sample_flags, `0x100` duration, `0x200` size, `0x400` flags, `0x800` cto (i32 for both versions). The record has 4 bytes per field present, and `count x record <= payload left` (else `Malformed("trun")`). With no size field and a default size of 0 a run of 1 or more samples is `Malformed("trun")` (a run whose length the file could not bound).
 - **Field resolution.** Duration, size and cto come from the record, else (duration, size) from tfhd, else trex. The flags of a sample come from the record, else (sample 0) first_sample_flags, else tfhd, else trex. `Sample::sync` is `flags & 0x0001_0000 == 0`; `Sample::flags` holds the resolved value.
-- **Run dts.** The `tfdt` for the first run of a `traf` that has one, else the end of the previous run of the track (any `moof`), starting at the sum of the `stts` deltas of `moov` (a track with no `moov` samples starts at 0). Past `i64::MAX` is `Malformed("trun")`.
+- **Run dts.** The `tfdt` for the first run of a `traf` that has one, else the end of the previous run of the track (any `moof`), starting at the sum of the `stts` deltas of `moov` (a track with no `moov` samples starts at 0). Past `i64::MAX` is `Unsupported("timing")` (also a `stts` sum of `moov` past `i64::MAX`, and a decode time past `i64::MAX` in the walk).
 - **What parse keeps.** Per non-empty `trun`, a private record of about 80 bytes (start offset, first dts, the `Extent` of the per-sample records, count, flags, the resolved defaults, the description index), charged with the doubling pattern. Parse reads each record range once, to sum durations and sizes (O(1) memory, cancel every 4096 records); a run without per-sample duration and size costs O(1). `Track::sample_count` is the `moov` count plus the counts of all runs.
 - **Walks.** `samples`, `sync_samples` and `sync_sample_at` continue after the `moov` samples through the runs in file order. A walk has one more window (4 KiB at most, charged at the start) for the records of the current run. A fragment sample past the end of the file is `Truncated`. `sync_samples` takes the `stss`-listed (or all) `moov` samples, then the fragment samples whose flags say sync; `sync_sample_at` treats both kinds alike.
 - **Time.** A walk to the end visits every sample; runs may overlap, so a hostile file can make that long: `samples`, `sync_samples` and `sync_sample_at` stop with `Malformed("trun")` (or `Malformed("stsz")` for `moov` samples) at a sample number above twice the file length. The fuzz target walks the first 65 536 samples of each track and runs `sync_samples` and `sync_sample_at` without a sample-count skip.
