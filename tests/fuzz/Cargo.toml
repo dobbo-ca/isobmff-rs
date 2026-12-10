@@ -111,3 +111,10 @@ path = "fuzz_targets/transform.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "movie_entry"
+path = "fuzz_targets/movie_entry.rs"
+test = false
+doc = false
+bench = false

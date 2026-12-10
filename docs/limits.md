@@ -68,7 +68,7 @@ asserts it is at most `stats.alloc` plus 8 KiB (the slack for the threads of the
   grows (doubling). The growing `Vec`s of the parse (tracks, entries, `other_boxes`, `trex`
   list, `moof` headers, fragment runs of about 80 bytes each) use the doubling charge of `meta/mod.rs`.
 - `max_properties` counts the children of the sample entries of all tracks together (`parse_movie`,
-  `read_movie`); `parse` and `read` count `ipco` children.
+  `read_movie`), whether or not the crate types them (`VideoEntry` reads the same children and allocates nothing); `parse` and `read` count `ipco` children.
 - Samples may overlap (chunk offsets may repeat, fragment runs may overlap), so the file size does not
   bound the sample count. The `samples` iterator, `sync_sample_at` (the `moov` loop without `stss`, and the fragment loop) and
   the fragment loop and the `moov` loop without `stss` of `sync_samples` stop with `Malformed("stsz")` or

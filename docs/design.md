@@ -390,6 +390,7 @@ let first = track.sync_samples(std::io::Cursor::new(&file[..]), 3, &limits, &can
 
 ```
 src/movie/
+  entry.rs    VideoEntry, Colr, Pasp, Mdcv, Clli, Amve, Btrt, Fiel, RawBox, ChildCounts: the typed children of a video sample entry
   mod.rs      Movie, Track, SampleEntry, Edit, Sample, parse_movie, read_movie, the moov/trak/mdia/minf/stbl/stsd parse
   stbl.rs     table headers: version, count, byte range, count checked against the payload
   frag.rs     trex, tfhd, tfdt, trun: one record per run, kept as ranges
@@ -435,8 +436,12 @@ pub struct SampleEntry {
     pub data_reference_index: u16,
     pub size: Option<(u16, u16)>,            // width, height of a visual entry
     pub boxes: Vec<Property>,                // children after the 78 visual fields; empty for non-visual entries
+    pub video: Option<VideoEntry>,           // typed view of those children (docs/movie-boxes.md); Some for every visual entry
 }
-impl SampleEntry { pub fn config(&self) -> Option<&Property>; } // first child of kind hvcC, avcC, av1C or vvcC
+impl SampleEntry {
+    pub fn config(&self) -> Option<&Property>; // first child of kind hvcC, avcC, av1C or vvcC
+    pub fn config_count(&self) -> u32;         // hvcC + avcC + av1C + vvcC children
+}
 pub struct Edit { pub segment_duration: u64, pub media_time: i64, pub rate_integer: i16, pub rate_fraction: i16 }
 
 pub struct Sample {
@@ -489,6 +494,23 @@ impl Track {
 | everything else (`udta`, `meta`, `tref`, `vmhd`, `sdtp`, `sbgp`, `sgpd`, `stps`, `subs`, `cslg`, `saiz`, `saio`, `senc`, `mvex`, ...) | `(FourCc, whole-box Extent)` in the `other_boxes` of the track (under `trak`) or of the movie (under `moov`) |
 
 Each of `tkhd mdia mdhd hdlr minf stbl stsd stts stsc` is required, plus one of `stsz`/`stz2` and one of `stco`/`co64`. A missing one is `Malformed(<4cc>)` (`stsz` or `stco` when neither of the pair is there). A second copy of a table, or both `stsz`+`stz2` or `stco`+`co64`, is `Malformed("stbl")`; a second `tkhd`, `mdia`, `mdhd`, `hdlr`, `minf`, `stbl` or `elst` is `Malformed(<4cc>)`. Box-structure errors inside `moov` fail the parse, as inside `meta`.
+
+#### Children of a video sample entry (`SampleEntry::video`)
+
+`SampleEntry::video: Option<VideoEntry>` is `Some` for every visual entry and is built in the same children walk that fills `boxes` (which is unchanged). Each typed field holds the first child of its type, `None` when absent or when that first child does not parse; `invalid` is the type of the first listed child whose payload was too short; `counts` (`ChildCounts`) counts every child by type, `colr` by `colour_type`, and everything outside the known set in `other` (with `first_other`). `SampleEntry::config_count()` is `hvcC + avcC + av1C + vvcC`. A too-short payload is reported, never an error; a trailing byte is ignored; a fixed size is the minimum, not the exact length. The caller's allow-list is the caller's; the crate reports facts. Integers are big endian. Spec details and the full counts list: docs/movie-boxes.md.
+
+| Child | Payload | Type |
+|---|---|---|
+| `colr` | `colour_type`; `nclx`: `u16 primaries, u16 transfer, u16 matrix, u8 full_range` (bit 7); `nclc`: `u16 x3`; `prof`/`rICC`: ICC bytes, not read; shorter than 4 bytes: `colr_other` and `invalid` | `Colr::{Nclx, Nclc, Icc(FourCc), Other(FourCc)}` |
+| `pasp` | `u32 hSpacing, u32 vSpacing` | `Pasp` |
+| `clap` | 32 bytes, the same parser as HEIF | `Clap` |
+| `mdcv` | 24 bytes: 3 x (`u16 x, u16 y`) in the order of H.265 D.3.28 (green, blue, red for RGB; 0.00002), `u16 white_x, white_y`, `u32 max_luminance`, `u32 min_luminance` (0.0001 cd/m2) | `Mdcv` |
+| `clli` | `u16 max_cll, u16 max_fall` | `Clli` |
+| `amve` | `u32 ambient_illuminance` (0.0001 lux), `u16 x, u16 y` (0.00002) | `Amve` |
+| `btrt` | `u32 bufferSizeDB, maxBitrate, avgBitrate` | `Btrt` |
+| `fiel` | `u8 fields` (1 progressive, 2 interlaced), `u8 detail`, kept raw | `Fiel` |
+| `dvcC`, `dvvC` | 24-byte Dolby Vision record, not parsed; a shorter payload is `None` and `invalid` | `RawBox { kind, whole, payload }` |
+| `hvcC avcC av1C vvcC lhvC vexu gama`, any other type | counted only | `ChildCounts` |
 
 ### How tables are stored
 

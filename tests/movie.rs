@@ -1400,3 +1400,370 @@ fn zero_size_stz2_samples_are_not_overlap() {
     assert_eq!(sync(t, &f, usize::MAX).unwrap().len(), 2000);
     assert_eq!(at(t, &f, i64::MAX), Some(2000));
 }
+
+// ---- sample-entry children (VideoEntry) ----
+
+use isobmff::{Amve, Btrt, Clap, Clli, Colr, Fiel, FourCc, Mdcv, Pasp, SampleEntry, VideoEntry};
+
+/// The first entry of a video track whose `stsd` entry has these children.
+fn entry_of(children: &[Vec<u8>]) -> SampleEntry {
+    let tables = [stts(&[]), stsc(&[]), stsz(&[]), stco(&[])];
+    let mut t = Trak::video(1, &tables);
+    t.stbl[0] = stsd_visual(b"hvc1", 8, 8, &children.concat());
+    let m = parse(&mp4(&moov(&[t.build()], &[]), 10));
+    m.tracks[0].entries[0].clone()
+}
+
+fn cc(k: &[u8; 4]) -> FourCc {
+    FourCc(*k)
+}
+
+fn mdcv_payload() -> Vec<u8> {
+    // G (13250, 34500), B (7500, 3000), R (34000, 16000), white (15635, 16450), 1000 and 0.005 cd/m2.
+    let p: [u16; 8] = [13250, 34500, 7500, 3000, 34000, 16000, 15635, 16450];
+    let mut v: Vec<u8> = p.iter().flat_map(|x| x.to_be_bytes()).collect();
+    v.extend_from_slice(&10_000_000u32.to_be_bytes());
+    v.extend_from_slice(&50u32.to_be_bytes());
+    v
+}
+
+#[test]
+fn video_entry_child_layouts() {
+    let btrt = cat(&[
+        &1u32.to_be_bytes(),
+        &2u32.to_be_bytes(),
+        &3u32.to_be_bytes(),
+    ]);
+    let e = entry_of(&[
+        bx(b"pasp", &[0, 0, 0, 2, 0, 0, 0, 3, 9, 9]), // trailing bytes ignored
+        clap((640, 1), (480, 1), (-2, 4), (6, 8)),
+        bx(b"mdcv", &mdcv_payload()),
+        bx(b"clli", &[0x03, 0xE8, 0x01, 0x90]),
+        bx(b"amve", &[0, 0, 0x27, 0x10, 0x3D, 0x13, 0x40, 0x42]),
+        bx(b"btrt", &btrt),
+        bx(b"fiel", &[2, 9]),
+    ]);
+    let v = e.video.unwrap();
+    assert_eq!(
+        v.pasp,
+        Some(Pasp {
+            h_spacing: 2,
+            v_spacing: 3
+        })
+    );
+    assert_eq!(
+        v.clap,
+        Some(Clap {
+            width_n: 640,
+            width_d: 1,
+            height_n: 480,
+            height_d: 1,
+            horiz_off_n: -2,
+            horiz_off_d: 4,
+            vert_off_n: 6,
+            vert_off_d: 8
+        })
+    );
+    assert_eq!(
+        v.mdcv,
+        Some(Mdcv {
+            primaries: [(13250, 34500), (7500, 3000), (34000, 16000)],
+            white: (15635, 16450),
+            max_luminance: 10_000_000,
+            min_luminance: 50
+        })
+    );
+    assert_eq!(
+        v.clli,
+        Some(Clli {
+            max_cll: 1000,
+            max_fall: 400
+        })
+    );
+    assert_eq!(
+        v.amve,
+        Some(Amve {
+            illuminance: 10_000,
+            x: 15635,
+            y: 16450
+        })
+    );
+    assert_eq!(
+        v.btrt,
+        Some(Btrt {
+            buffer_size: 1,
+            max_bitrate: 2,
+            avg_bitrate: 3
+        })
+    );
+    assert_eq!(
+        v.fiel,
+        Some(Fiel {
+            fields: 2,
+            detail: 9
+        })
+    );
+    assert_eq!(v.invalid, None);
+    // boxes is unchanged: every child, in order.
+    assert_eq!(e.boxes.len(), 7);
+    let n = v.counts;
+    assert_eq!(
+        [
+            n.pasp, n.clap, n.mdcv, n.clli, n.amve, n.btrt, n.fiel, n.other
+        ],
+        [1, 1, 1, 1, 1, 1, 1, 0]
+    );
+}
+
+#[test]
+fn short_child_payloads_are_invalid_not_errors() {
+    for (kind, len) in [
+        (b"pasp", 8),
+        (b"clap", 32),
+        (b"mdcv", 24),
+        (b"clli", 4),
+        (b"amve", 8),
+        (b"btrt", 12),
+        (b"fiel", 2),
+        (b"dvcC", 24),
+        (b"dvvC", 24),
+    ] {
+        // Exactly the minimum parses, one byte less does not.
+        let ok = entry_of(&[bx(kind, &vec![1; len])]).video.unwrap();
+        assert_eq!(ok.invalid, None, "{kind:?}");
+        let typed = |v: &VideoEntry| {
+            [
+                v.pasp.is_some(),
+                v.clap.is_some(),
+                v.mdcv.is_some(),
+                v.clli.is_some(),
+                v.amve.is_some(),
+                v.btrt.is_some(),
+                v.fiel.is_some(),
+                v.dvcc.is_some(),
+                v.dvvc.is_some(),
+            ]
+            .iter()
+            .filter(|b| **b)
+            .count()
+        };
+        assert_eq!(typed(&ok), 1, "{kind:?}");
+        // Trailing bytes change nothing.
+        let long = entry_of(&[bx(kind, &vec![1; len + 3])]).video.unwrap();
+        assert_eq!(long.invalid, None);
+        assert_eq!(typed(&long), 1);
+        if kind != b"dvcC" && kind != b"dvvC" {
+            let f = |v: &VideoEntry| {
+                format!(
+                    "{:?}",
+                    (
+                        &v.pasp, &v.clap, &v.mdcv, &v.clli, &v.amve, &v.btrt, &v.fiel
+                    )
+                )
+            };
+            assert_eq!(f(&ok), f(&long), "{kind:?}");
+        }
+        let bad = entry_of(&[bx(kind, &vec![1; len - 1])]).video.unwrap();
+        assert_eq!(bad.invalid, Some(cc(kind)));
+        assert_eq!(typed(&bad), 0, "{kind:?}");
+        let n = bad.counts;
+        assert_eq!(
+            [
+                n.pasp, n.clap, n.mdcv, n.clli, n.amve, n.btrt, n.fiel, n.dvcc, n.dvvc
+            ]
+            .iter()
+            .sum::<u32>(),
+            1
+        );
+        assert_eq!(n.other, 0);
+    }
+}
+
+#[test]
+fn fiel_keeps_raw_details() {
+    for d in [0u8, 1, 6, 9, 14] {
+        let fields = if d == 0 || d == 1 { 1 } else { 2 };
+        let v = entry_of(&[bx(b"fiel", &[fields, d])]).video.unwrap();
+        let f = v.fiel.unwrap();
+        assert_eq!((f.fields, f.detail), (fields, d));
+        assert_eq!(f.is_progressive(), fields == 1);
+    }
+}
+
+#[test]
+fn colr_types_and_counts() {
+    let colr = |payload: &[u8]| entry_of(&[bx(b"colr", payload)]).video.unwrap();
+    // HLG: BT.2020, ARIB STD-B67, BT.2020 non-constant, with and without the range bit.
+    let v = entry_of(&[colr_nclx(9, 18, 9, true)]).video.unwrap();
+    assert_eq!(
+        v.colr,
+        Some(Colr::Nclx {
+            primaries: 9,
+            transfer: 18,
+            matrix: 9,
+            full_range: true
+        })
+    );
+    let v = entry_of(&[colr_nclx(1, 1, 1, false)]).video.unwrap();
+    assert_eq!(
+        v.colr,
+        Some(Colr::Nclx {
+            primaries: 1,
+            transfer: 1,
+            matrix: 1,
+            full_range: false
+        })
+    );
+    assert_eq!(v.counts.colr_nclx, 1);
+    // nclc: three u16, no range bit; trailing bytes ignored.
+    let v = colr(&[b'n', b'c', b'l', b'c', 0, 1, 0, 1, 0, 6, 7]);
+    assert_eq!(
+        v.colr,
+        Some(Colr::Nclc {
+            primaries: 1,
+            transfer: 1,
+            matrix: 6
+        })
+    );
+    assert_eq!((v.counts.colr_nclc, v.invalid), (1, None));
+    // ICC: the type only.
+    let v = colr(b"prof\x01\x02\x03");
+    assert_eq!(v.colr, Some(Colr::Icc(cc(b"prof"))));
+    assert_eq!(v.counts.colr_icc, 1);
+    let v = colr(b"rICC");
+    assert_eq!(v.colr, Some(Colr::Icc(cc(b"rICC"))));
+    assert_eq!(v.counts.colr_icc, 1);
+    // An unknown type.
+    let v = colr(b"abcd\0");
+    assert_eq!(v.colr, Some(Colr::Other(cc(b"abcd"))));
+    assert_eq!((v.counts.colr_other, v.invalid), (1, None));
+    // Short nclx and nclc: counted in their own bucket, invalid.
+    let v = colr(b"nclx\0\x09\0\x12\0\x09");
+    assert_eq!(
+        (v.colr, v.counts.colr_nclx, v.invalid),
+        (None, 1, Some(cc(b"colr")))
+    );
+    let v = colr(b"nclc\0\x01\0\x01\0");
+    assert_eq!(
+        (v.colr, v.counts.colr_nclc, v.invalid),
+        (None, 1, Some(cc(b"colr")))
+    );
+    // No colour type at all.
+    let v = colr(&[0, 1]);
+    assert_eq!(
+        (v.colr, v.counts.colr_other, v.invalid),
+        (None, 1, Some(cc(b"colr")))
+    );
+    // Two colr of different types: counted by type, the first is kept.
+    let v = entry_of(&[colr_nclx(9, 16, 9, false), colr_icc(&[1, 2])])
+        .video
+        .unwrap();
+    assert!(matches!(v.colr, Some(Colr::Nclx { transfer: 16, .. })));
+    assert_eq!((v.counts.colr_nclx, v.counts.colr_icc), (1, 1));
+    let v = entry_of(&[colr_icc(&[1, 2]), colr_nclx(9, 16, 9, false)])
+        .video
+        .unwrap();
+    assert_eq!(v.colr, Some(Colr::Icc(cc(b"prof"))));
+}
+
+#[test]
+fn counts_other_children_and_terminator() {
+    // Two mdcv: the typed field holds the first. A short first child stays None even when the second parses.
+    let mut other = mdcv_payload();
+    other[0] = 0;
+    let v = entry_of(&[bx(b"mdcv", &mdcv_payload()), bx(b"mdcv", &other)])
+        .video
+        .unwrap();
+    assert_eq!(v.counts.mdcv, 2);
+    assert_eq!(v.mdcv.unwrap().primaries[0].0, 13250);
+    let v = entry_of(&[bx(b"pasp", &[0; 7]), pasp(1, 1)]).video.unwrap();
+    assert_eq!(
+        (v.pasp, v.counts.pasp, v.invalid),
+        (None, 2, Some(cc(b"pasp")))
+    );
+    // The first invalid child wins `invalid`.
+    let v = entry_of(&[bx(b"clli", &[0]), bx(b"fiel", &[1])])
+        .video
+        .unwrap();
+    assert_eq!(v.invalid, Some(cc(b"clli")));
+    // uuid, a vendor type, gama, lhvC, vexu, and the QuickTime terminator.
+    let e = entry_of(&[
+        hvcc(),
+        unknown(b"avcC"),
+        bx(b"uuid", &[7; 20]),
+        unknown(b"abcd"),
+        unknown(b"gama"),
+        unknown(b"lhvC"),
+        unknown(b"vexu"),
+        unknown(b"vexu"),
+        vec![0; 4],
+    ]);
+    let n = e.video.unwrap().counts;
+    assert_eq!((n.hvcc, n.avcc, n.av1c, n.vvcc), (1, 1, 0, 0));
+    assert_eq!((n.other, n.first_other), (2, Some(cc(b"uuid"))));
+    assert_eq!((n.gama, n.lhvc, n.vexu), (1, 1, 2));
+    assert_eq!(e.config_count(), 2);
+    assert_eq!(e.boxes.len(), 8);
+    let e = entry_of(&[av1c()]);
+    assert_eq!(e.config_count(), 1);
+    assert_eq!(entry_of(&[]).config_count(), 0);
+    // Dolby Vision: raw extents, 24-byte records.
+    let e = entry_of(&[
+        bx(b"dvcC", &[5; 24]),
+        bx(b"dvvC", &[6; 24]),
+        bx(b"dvcC", &[7; 24]),
+    ]);
+    let v = e.video.unwrap();
+    let (c, d) = (v.dvcc.unwrap(), v.dvvc.unwrap());
+    assert_eq!((c.kind, d.kind), (cc(b"dvcC"), cc(b"dvvC")));
+    assert_eq!(c.payload, e.boxes[0].range);
+    assert_eq!(c.whole.offset + 8, c.payload.offset);
+    assert_eq!((c.whole.length, c.payload.length), (32, 24));
+    assert_eq!(d.payload, e.boxes[1].range);
+    assert_eq!((v.counts.dvcc, v.counts.dvvc, v.counts.other), (2, 1, 0));
+}
+
+#[test]
+fn only_visual_entries_have_video() {
+    let tables = [stts(&[]), stsc(&[]), stsz(&[]), stco(&[])];
+    let mut t = Trak::video(1, &tables);
+    t.handler = *b"soun";
+    t.stbl[0] = stsd_audio();
+    let m = parse(&mp4(&moov(&[t.build()], &[]), 10));
+    let e = &m.tracks[0].entries[0];
+    assert!(e.video.is_none() && e.boxes.is_empty());
+    assert_eq!(e.config_count(), 0);
+}
+
+#[test]
+fn entry_fuzz_counts_match_children_walked() {
+    let l = Limits::default();
+    let kids = [
+        colr_nclx(1, 1, 1, false),
+        bx(b"colr", &[0]),
+        unknown(b"abcd"),
+        pasp(1, 1),
+        vec![0; 4],
+    ]
+    .concat();
+    let payload = cat(&[&[0; 6], &1u16.to_be_bytes(), &[0; 70], &kids]);
+    assert_eq!(isobmff::__fuzz::entry(&payload, &l), Ok((4, 4)));
+}
+
+#[test]
+fn colr_nclx_trailing_bytes_ignored() {
+    let mut p = colr_nclx(9, 16, 9, true);
+    p.extend_from_slice(&[7, 7]);
+    p[3] += 2; // the box size covers the two extra bytes
+    let v = entry_of(&[p]).video.unwrap();
+    assert_eq!(
+        v.colr,
+        Some(Colr::Nclx {
+            primaries: 9,
+            transfer: 16,
+            matrix: 9,
+            full_range: true
+        })
+    );
+    assert_eq!(v.invalid, None);
+}

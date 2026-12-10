@@ -74,7 +74,7 @@ reported (below), never an error.
 | `amve` | `u32 ambient_illuminance` (0.0001 lux), `u16 ambient_light_x, u16 ambient_light_y` (0.00002, CIE 1931) (8 bytes) | `Amve { illuminance, x, y }` | 14496-12 amendment for `AmbientViewingEnvironmentBox`; H.265 D.3.39 |
 | `btrt` | `u32 bufferSizeDB, u32 maxBitrate, u32 avgBitrate` (12 bytes) | `Btrt { buffer_size, max_bitrate, avg_bitrate }` | 14496-12 8.5.2 |
 | `fiel` | `u8 fields` (1 progressive, 2 interlaced), `u8 detail` (fields = 1: 0 only one field; fields = 2: 1 T displayed and stored first, 6 B displayed and stored first, 9 B displayed earliest and T stored first, 14 T displayed earliest and B stored first) (2 bytes) | `Fiel { fields, detail }`; `Fiel::is_progressive()` is `fields == 1` | QTFF "Field/Frame Information" |
-| `dvcC`, `dvvC` | 24 bytes (Dolby Vision configuration record: `dv_version_major/minor`, profile, level, `rpu_present`, `el_present`, `bl_present`, `dv_bl_signal_compatibility_id`, reserved) | `RawBox`: not parsed here | Dolby Vision ISOBMFF binding |
+| `dvcC`, `dvvC` | 24 bytes (Dolby Vision configuration record: `dv_version_major/minor`, profile, level, `rpu_present`, `el_present`, `bl_present`, `dv_bl_signal_compatibility_id`, reserved) | `RawBox`: not parsed here; a payload under 24 bytes is `None` and sets `invalid` | Dolby Vision ISOBMFF binding |
 | `lhvC`, `vexu`, `gama`, `hvcC`, `avcC`, `av1C`, `vvcC` | not parsed here beyond what `Property` already does | counted only | 14496-15; QTFF; AV1-ISOBMFF |
 
 A fixed-size payload is the minimum, not the exact length.
