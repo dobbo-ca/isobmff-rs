@@ -228,7 +228,11 @@ pub fn children<R: Read + Seek>(r: R, within: Extent, limits: &Limits, cancel: &
 ```
 
 `within` is the whole box of a container (it skips the header and, for `meta`, the FullBox word by the same
-rule; a `meta` of form `Unknown` lists nothing); it must lie in the file (else `Truncated`). The walk uses
+rule; a `meta` of form `Unknown` lists nothing; a video sample entry, `SampleEntry::range` of a track
+whose handler is `vide`, skips the 78 bytes of SampleEntry and VisualSampleEntry fields after the header,
+14496-12 12.1.3, so the list is the children that `ChildCounts` counts, in file order); it must lie in the
+file (else `Truncated`). A checker that walks the same bytes with its own reader can compare its list
+(types, order, extents) with this one. The walk uses
 `lenient_tail`: a trailing 4-byte zero (the QuickTime `udta` terminator) ends it without error. Headers are read 16 bytes at a time; the Vec is charged;
 `max_boxes` and cancel apply.
 
@@ -310,7 +314,9 @@ Parity: the ffprobe gate compares samples only and is unchanged; this work adds 
    both `fragment_other_from`, `Track::hdlr`, `Movie::frag_meta`, `Movie::tail`; `__fuzz::meta`, `movie_meta`,
    seeds; `read_movie` equals `parse_movie`; limit and cancel tests; alloc test; the `Limits::max_meta_bytes`
    rustdoc and docs/limits.md row for the `read_movie` copy.
-3. **Facts and `children`** (S). `Movie::facts`, `BoxFacts`, `children`; the end-to-end test; the `movie` fuzz
+3. **Facts and `children`** (S). `Movie::facts`, `BoxFacts`, `children`; the end-to-end test; a test that
+   `children` over a video `SampleEntry::range` (with an ICC `colr`, a duplicate and an unknown child) lists
+   every child in file order with the extents a byte-level walk finds, and agrees with `ChildCounts`; the `movie` fuzz
    body extended; doc updates for the whole page (design.md pointer and module layout).
 
 PR 1 and PR 2 are independent (PR 2 touches `Movie`/`Track`, PR 1 `SampleEntry`); PR 3 needs both. Timing
