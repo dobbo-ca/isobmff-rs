@@ -580,6 +580,10 @@ Tables are not decoded into Vecs. At parse time each table's FullBox version and
 - **Kept raw.** `mfra`/`tfra`, `sidx`, `mehd`, `sdtp`, `senc` and the other boxes are kept raw and not used.
 - **Errors.** Tokens `mvex trex traf tfhd tfdt trun`.
 
+### Sample-entry children and raw metadata boxes
+
+The typed children of a video sample entry (`colr` nclx/nclc, `pasp`, `clap`, `mdcv`, `clli`, `amve`, `btrt`, `fiel`, `dvcC`/`dvvC` raw), per-type child counts for unlisted-child detection, the raw extents of `udta`, `meta` (`keys`, `ilst`), `uuid`, `tref` and `tapt` at file, `moov` and `trak` level, and `Movie::facts` are specified in docs/movie-boxes.md. isobmff-rs reports facts; the caller decides what is allowed.
+
 ## Limits
 
 `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie` and the sample walks of `Track` take `&Limits` and `&AtomicBool` (cancel); the `Heif` accessors work on the already-bounded graph. Each cap has its own `Limit`
