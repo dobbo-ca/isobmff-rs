@@ -210,7 +210,7 @@ pub use movie::{
     Amve, Btrt, ChildCounts, Clli, Colr, Edit, Fiel, Mdcv, Movie, Pasp, RawBox, Sample,
     SampleEntry, Samples, Track, VideoEntry, parse_movie, read_movie,
 };
-pub use movie::{ApertureDim, MetaBox, MetaForm, RawBoxes, Tapt};
+pub use movie::{ApertureDim, BoxFacts, MetaBox, MetaForm, RawBoxes, Tapt, children};
 pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, Rect};
 pub use transform::{
     Chroma, Plane, Planes, Samples as PlaneSamples, apply_transforms, transformed_size,
@@ -738,7 +738,9 @@ pub mod __fuzz {
     }
 
     /// `parse_movie`, then for every track a walk of the first 65 536 samples, `sync_samples(4)` and
-    /// `sync_sample_at` at `i64::MIN`, 0 and `i64::MAX`, all over `Cursor::new(data)`.
+    /// `sync_sample_at` at `i64::MIN`, 0 and `i64::MAX`, all over `Cursor::new(data)`; then
+    /// `Movie::facts(&[])` and `children` on every raw-box extent, `MetaBox` (with `keys`/`ilst`),
+    /// `Tapt` and sample entry (results ignored).
     ///
     /// # Errors
     ///
@@ -754,6 +756,36 @@ pub mod __fuzz {
             for at in [i64::MIN, 0, i64::MAX] {
                 let _ = t.sync_sample_at(std::io::Cursor::new(data), at, limits, &cancel);
             }
+        }
+        let _ = m.facts(&[]);
+        // `children` on every extent of every raw box, and on every sample entry.
+        let mut at: Vec<Extent> = Vec::new();
+        let levels = [&m.top, &m.moov]
+            .into_iter()
+            .chain(m.tracks.iter().map(|t| &t.raw));
+        for raw in levels {
+            at.extend(raw.udta.iter().chain(&raw.uuid).chain(&raw.tref));
+            for t in &raw.tapt {
+                at.push(t.whole);
+                at.extend(t.children.iter().map(|c| c.whole));
+            }
+        }
+        for x in [&m.top, &m.moov]
+            .into_iter()
+            .flat_map(|raw| &raw.meta)
+            .chain(m.tracks.iter().flat_map(|t| &t.raw.meta))
+            .chain(&m.frag_meta)
+        {
+            at.push(x.whole);
+            at.extend(x.keys.iter().chain(&x.ilst));
+        }
+        at.extend(
+            m.tracks
+                .iter()
+                .flat_map(|t| t.entries.iter().map(|e| e.range)),
+        );
+        for e in at {
+            let _ = children(std::io::Cursor::new(data), e, limits, &cancel);
         }
         Ok(())
     }

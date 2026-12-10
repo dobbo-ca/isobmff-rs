@@ -19,7 +19,7 @@ use crate::{Error, Extent, FourCc, Ftyp, Limit, Limits, Stats, ftyp, io_err, rea
 use stbl::{Chunks, Sizes, Stbl, Table};
 
 pub use entry::{Amve, Btrt, ChildCounts, Clli, Colr, Fiel, Mdcv, Pasp, RawBox, VideoEntry};
-pub use raw::{ApertureDim, MetaBox, MetaForm, RawBoxes, Tapt};
+pub use raw::{ApertureDim, BoxFacts, MetaBox, MetaForm, RawBoxes, Tapt, children};
 pub use walk::Samples;
 
 /// The first top-level box of a movie file (QuickTime files need no `ftyp`).
