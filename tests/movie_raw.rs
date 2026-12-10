@@ -296,7 +296,7 @@ fn trak_level() {
     let uuid = bx(b"uuid", &[7; 20]);
     let tref = bx(b"tref", &bx(b"chap", &[0, 0, 0, 2]));
     let clef = aperture(b"clef", 64 << 16, 48 << 16);
-    let tapt = tapt_box(&[clef.clone()]);
+    let tapt = tapt_box(std::slice::from_ref(&clef));
     let f = file_with_trak(&[
         meta.clone(),
         udta.clone(),
@@ -412,7 +412,7 @@ fn meta_forms() {
     let ilst = ilst_box(1);
     for (full, form) in [(true, MetaForm::FullBox), (false, MetaForm::Plain)] {
         let meta = meta_box(full, &[hdlr(b"mdta"), keys.clone(), ilst.clone()]);
-        let f = file_with_trak(&[meta.clone()]);
+        let f = file_with_trak(std::slice::from_ref(&meta));
         let m = parse(&f);
         assert_eq!(
             m.tracks[0].raw.meta,
@@ -458,7 +458,7 @@ fn meta_with_an_unreadable_first_word_is_a_fact() {
     let mut metas: Vec<Vec<u8>> = bad_words.iter().map(|w| bx(b"meta", w)).collect();
     metas.push(bx(b"meta", &[])); // an empty 8-byte `meta`
     for meta in metas {
-        let f = file_with_trak(&[meta.clone()]);
+        let f = file_with_trak(std::slice::from_ref(&meta));
         let m = parse(&f);
         assert_eq!(
             m.tracks[0].raw.meta,
