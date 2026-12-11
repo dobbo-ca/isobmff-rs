@@ -9,7 +9,9 @@
 //! `av01`, and writes that track again with `isobmff::MovieWriter`: the same sample bytes, decode
 //! times, durations and sync samples, the source `mvhd`, `tkhd`, `mdhd`, `hdlr` and edit list, the
 //! entry's `av1C`, first `nclx` `colr` (or code points 2/2/2 when there is none), `pasp`, `mdcv`,
-//! `clli`, `amve` and `clap`. The video edit list is passed through unchanged, an empty edit
+//! `clli`, `amve` and `clap`, the source `tapt` (unscaled: the copy keeps the coded size) and the
+//! `udta`, `meta` and `uuid` boxes of `isobmff::RawHead::read` (none, and `raw not copied` on
+//! stderr, when a `meta` has an `iloc` that points at file offsets). The video edit list is passed through unchanged, an empty edit
 //! included; it does not go through `isobmff::copy_edits`. A fragment starts at every sync sample. The last sample's duration
 //! is what is left of the `mdhd` duration (0 when nothing is left). Every `soun` track is copied
 //! with `isobmff::CopiedTrack` and `WriteSample::copy` when all of them can be (none otherwise);
@@ -26,7 +28,7 @@ use std::sync::atomic::AtomicBool;
 
 use isobmff::{
     Av1Track, Colr, CopiedTrack, Error, Extent, Limits, Movie, MovieSpec, MovieWriter, Nclx,
-    Sample, Track, TrackHeader, WriteSample, video_flags,
+    RawHead, Sample, Track, TrackAperture, TrackHeader, WriteSample, video_flags,
 };
 
 enum Outcome {
@@ -166,6 +168,28 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             full_range: false,
         },
     };
+    // A copied `meta` whose `iloc` points at file offsets would point at the wrong bytes, so such
+    // a file is rewritten without its raw boxes.
+    let raw = if movie
+        .top
+        .meta
+        .iter()
+        .chain(&movie.moov.meta)
+        .chain(movie.tracks.iter().flat_map(|a| &a.raw.meta))
+        .any(|m| m.iloc_file_offset == Some(true))
+    {
+        eprintln!("raw not copied: meta iloc at file offsets");
+        None
+    } else {
+        match RawHead::read(&movie, Cursor::new(&file[..]), &limits, &cancel) {
+            Ok(r) => Some(r),
+            Err(Error::Truncated | Error::Unsupported(_)) => return Ok(Outcome::Skip("raw")),
+            Err(e) => return Err(format!("RawHead::read: {e}")),
+        }
+    };
+    let Ok(tapt) = TrackAperture::read(t) else {
+        return Ok(Outcome::Skip("tapt"));
+    };
 
     let mut all: Vec<Sample> = Vec::new();
     for s in t.samples(Cursor::new(&file[..]), &limits, &cancel) {
@@ -245,10 +269,10 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             clli: child(&file, t, b"clli"),
             amve: child(&file, t, b"amve"),
             clap: video.clap,
-            tapt: None,
+            tapt,
         },
         audio: &copied,
-        raw: None,
+        raw: raw.as_ref(),
     };
     let mut w = match MovieWriter::new(Vec::new(), &spec, &limits, &cancel) {
         Ok(w) => w,

@@ -8,11 +8,14 @@
 #                            (isobmff-oracle mp4 against ffprobe); a rewrap with audio (the
 #                            `soun` tracks copied by fmp4w) must give the same audio packets
 #                            (ffmpeg -c copy -f framemd5) as the source; each av01 .mp4 is also
-#                            muxed with a corpus AAC track (stream copy) so that this runs; the report
+#                            muxed with a corpus AAC track (stream copy) so that this runs; a
+#                            synthetic source (rawsrc, examples/rawbox.rs) with uuid, moov/udta,
+#                            moov/meta, trak/udta and trak/tapt must keep them in its rewrap byte for
+#                            byte, with the same ffprobe tags (gate 8f); the report
 #                            is summary.md and fmp4.diff; the caller writes `status` (0 only when
 #                            every gate passed)
-# Binaries on PATH: fmp4w (examples/fmp4w.rs), isobmff-oracle (examples/oracle.rs), ffprobe,
-# ffmpeg and gawk. The corpus is the BuildKit cache mount of fetch.sh at /data, as in run.sh.
+# Binaries on PATH: fmp4w (examples/fmp4w.rs), rawbox (examples/rawbox.rs), isobmff-oracle
+# (examples/oracle.rs), ffprobe, ffmpeg and gawk. The corpus is the BuildKit cache mount of fetch.sh at /data, as in run.sh.
 # Environment: FMP4_MIN_EQUAL (default 3): the least number of files whose decoded frames are
 # compared and equal, so a decoder that did not work fails the gate instead of passing it empty;
 # FMP4_MIN_AUDIO (default 1): the least number of rewraps whose audio packets are compared.
@@ -69,12 +72,49 @@ mixes() {
   done < $W/av1
 }
 
+# rawsrc: the synthetic source of gate 8f, from the first av01 .mp4 of $W/av1 that works: its video
+# stream copied by ffmpeg with format tags (moov/udta), then `rawbox insert` adds a top-level uuid,
+# a moov/meta, a trak/udta and a trak/tapt; fmp4w must rewrap it. Prints "raw__synthetic.mp4<TAB>path".
+rawsrc() {
+  mkdir -p $W/raw
+  while IFS=$tab read -r n f; do
+    ffmpeg -nostdin -v error -y -i "$f" -map 0:v:0 -c copy -metadata title='fmp4w raw source' \
+      -metadata comment=synthetic $W/raw/a.mp4 2>> $W/raw/log &&
+      rawbox insert $W/raw/a.mp4 $W/raw/synthetic.mp4 2>> $W/raw/log &&
+      fmp4w $W/raw/synthetic.mp4 $W/raw/probe.mp4 >> $W/raw/log 2>&1 &&
+      { printf 'raw__synthetic.mp4\t%s\n' "$W/raw/synthetic.mp4"; return 0; }
+  done < $W/av1
+}
+
+# tags <file>: the stream and format tags of ffprobe, without the ftyp ones (the copy writes its own)
+# and the stream `encoder` (ffmpeg's name for the compressorname, "AOM Coding" in the copy's av01).
+tags() {
+  ffprobe -v error -show_entries stream_tags:format_tags "$1" 2>&1 |
+    grep -v -e '^TAG:major_brand=' -e '^TAG:minor_version=' -e '^TAG:compatible_brands=' |
+    gawk '/^\[STREAM\]/ { s = 1 } /^\[\/STREAM\]/ { s = 0 } !(s && /^TAG:encoder=/)'
+}
+
+# rawcheck <source> <copy>: gate 8f. Every udta, meta and uuid box of the source (rawbox dump) is in
+# the copy byte for byte, the tapt children have the same sizes, and ffprobe reads the same tags.
+rawcheck() {
+  rawbox dump "$1" $W/raw/a && rawbox dump "$2" $W/raw/b || { echo "rawbox dump failed"; return; }
+  for k in top.uuid.0 moov.udta.0 moov.meta.0 trak1.udta.0 trak1.tapt; do
+    [ -f $W/raw/a/$k ] || echo "the synthetic source has no $k"
+  done
+  diff -r $W/raw/a $W/raw/b
+  tags "$1" > $W/raw/a.tags; tags "$2" > $W/raw/b.tags
+  grep -q '^TAG:title=fmp4w raw source$' $W/raw/a.tags || echo "ffprobe: the source has no title tag"
+  grep -q '^TAG:com.example.synthetic=raw meta$' $W/raw/a.tags || echo "ffprobe: the source has no mdta tag"
+  diff $W/raw/a.tags $W/raw/b.tags
+}
+
 full() {
   REP=$1 bad=0
   rm -rf $W; mkdir -p "$REP" $W/out $W/m $W/t
   corpus > $W/files
   mixes > $W/mixed; cat $W/mixed >> $W/files
-  total=0 rewrapped=0 equal=0 skipped=0 undecodable=0 audio=0 dropped=0
+  rawsrc > $W/rawsrc; cat $W/rawsrc >> $W/files
+  total=0 rewrapped=0 equal=0 skipped=0 undecodable=0 audio=0 dropped=0 noraw=0
   mixed=$(wc -l < $W/mixed); mixed=$((mixed + 0))
   MIN_AUDIO=${FMP4_MIN_AUDIO:-1}
   : > $W/d-fmp4w; : > $W/d-packets; : > $W/d-stderr; : > $W/d-decode; : > $W/d-diff; : > $W/d-gate5
@@ -89,6 +129,7 @@ full() {
       *) echo "$n${tab}fmp4w failed: $(head -n 1 $W/err)" >> $W/d-fmp4w; rm -f "$W/out/$n"; continue ;;
     esac
     rewrapped=$((rewrapped + 1))
+    ! grep -q '^raw not copied' $W/err || noraw=$((noraw + 1))
     id=$(ffprobe -v error -show_entries stream=id -of csv=p=0 "$W/out/$n" 2> /dev/null | head -n 1)
     id=$((${id:-0} + 0))
     # (a) the same packets, (b) no ffprobe error on the rewrap.
@@ -140,6 +181,14 @@ full() {
     [ ! -s $W/d1 ] || { echo "=== $n"; head -n 40 $W/d1; } >> $W/d-gate5
   done
 
+  # (f) the raw boxes and tapt of the synthetic source.
+  # The source is rewrapped here again, so the check does not depend on the loop's output name.
+  if [ -s $W/rawsrc ] && fmp4w $W/raw/synthetic.mp4 $W/raw/copy.mp4 > /dev/null 2>> $W/raw/log; then
+    rawcheck $W/raw/synthetic.mp4 $W/raw/copy.mp4 > $W/d-raw 2>&1
+  else
+    { echo "no synthetic raw-box source was built and rewrapped"; head -n 20 $W/raw/log 2> /dev/null; } > $W/d-raw
+  fi
+
   [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
   [ "$audio" -ge "$MIN_AUDIO" ] ||
     echo "only $audio rewraps with audio compared, want at least $MIN_AUDIO" >> $W/d-cover
@@ -153,6 +202,7 @@ full() {
     echo "| av01 files muxed with an AAC track (mix__) | $mixed |"
     echo "| rewrapped with audio, audio packets compared | $audio |"
     echo "| rewrapped without their audio (CopiedTrack::read refused it) | $dropped |"
+    echo "| rewrapped without their udta/meta/uuid (a meta iloc at file offsets) | $noraw |"
     echo "| source not decodable by ffmpeg, not compared | $undecodable |"
     echo "| decoded frames equal | $equal |"
     if [ -s $W/skip-reasons ]; then
@@ -168,9 +218,10 @@ full() {
   gate "8c decoded source equals decoded rewrap" $W/d-diff
   gate "8d gate 5 on the rewraps" $W/d-gate5
   gate "8e audio packets of source and rewrap equal" $W/d-audio
+  gate "8f raw boxes, tapt and ffprobe tags of the synthetic source kept" $W/d-raw
   gate "8 coverage: equal decodes >= $MIN, audio compares >= $MIN_AUDIO" $W/d-cover
   : > $W/all.diff
-  for d in d-fmp4w d-packets d-stderr d-decode d-diff d-gate5 d-audio d-cover; do
+  for d in d-fmp4w d-packets d-stderr d-decode d-diff d-gate5 d-audio d-raw d-cover; do
     [ -s $W/$d ] && { echo "=== $d"; cat $W/$d; } >> $W/all.diff
   done
   if [ -s $W/all.diff ]; then
