@@ -182,15 +182,11 @@ full() {
   done
 
   # (f) the raw boxes and tapt of the synthetic source.
-  if [ -s $W/rawsrc ] && [ -f $W/out/raw__synthetic.mp4 ]; then
-    rawcheck $W/raw/synthetic.mp4 $W/out/raw__synthetic.mp4 > $W/d-raw 2>&1
+  # The source is rewrapped here again, so the check does not depend on the loop's output name.
+  if [ -s $W/rawsrc ] && fmp4w $W/raw/synthetic.mp4 $W/raw/copy.mp4 > /dev/null 2>> $W/raw/log; then
+    rawcheck $W/raw/synthetic.mp4 $W/raw/copy.mp4 > $W/d-raw 2>&1
   else
-    {
-      echo "no synthetic raw-box source was built and rewrapped"
-      echo "rawsrc: $(cat $W/rawsrc 2> /dev/null | od -c | head -n 3)"
-      ls -la $W/raw $W/out 2>&1 | grep -e raw -e synthetic -e total
-      head -n 20 $W/raw/log 2> /dev/null
-    } > $W/d-raw
+    { echo "no synthetic raw-box source was built and rewrapped"; head -n 20 $W/raw/log 2> /dev/null; } > $W/d-raw
   fi
 
   [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
