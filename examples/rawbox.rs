@@ -4,7 +4,11 @@
 //! ```text
 //! rawbox insert <in.mp4> <out.mp4>
 //! rawbox dump <file> <dir>
+//! rawbox hdlr <file>
 //! ```
+//!
+//! `hdlr` prints, for each track of `<file>` in order of track id, `<id> <hex>`: the whole
+//! `mdia/hdlr` box of the track in lower-case hex, one line per track (gate 8g).
 //!
 //! `insert` takes an MP4 whose last top-level box is `moov` (as ffmpeg writes it without
 //! `+faststart`) and adds synthetic boxes: a `tapt` (`clef`, `prof`, `enof`) and a `udta` (`©nam`)
@@ -29,7 +33,8 @@ fn main() -> ExitCode {
     let r = match args.as_slice() {
         [_, cmd, a, b] if cmd == "insert" => insert(a, b),
         [_, cmd, a, b] if cmd == "dump" => dump(a, b),
-        _ => Err("usage: rawbox insert <in.mp4> <out.mp4> | rawbox dump <file> <dir>".into()),
+        [_, cmd, a] if cmd == "hdlr" => hdlr(a),
+        _ => Err("usage: rawbox insert <in> <out> | dump <file> <dir> | hdlr <file>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -160,6 +165,23 @@ fn slice(file: &[u8], e: Extent) -> Option<&[u8]> {
     let start = usize::try_from(e.offset).ok()?;
     let end = usize::try_from(e.end()?).ok()?;
     file.get(start..end)
+}
+
+fn hdlr(input: &str) -> Result<(), String> {
+    let file = fs::read(input).map_err(|e| format!("read: {e}"))?;
+    let movie = isobmff::parse_movie(&file, &Limits::default(), &AtomicBool::new(false))
+        .map_err(|e| format!("parse_movie: {e}"))?;
+    let mut lines = Vec::new();
+    for t in &movie.tracks {
+        let b = slice(&file, t.hdlr).ok_or("hdlr past the end")?;
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        lines.push((t.id, hex));
+    }
+    lines.sort();
+    for (id, hex) in lines {
+        println!("{id} {hex}");
+    }
+    Ok(())
 }
 
 fn dump(input: &str, dir: &str) -> Result<(), String> {

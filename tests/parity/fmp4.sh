@@ -11,7 +11,9 @@
 #                            muxed with a corpus AAC track (stream copy) so that this runs; a
 #                            synthetic source (rawsrc, examples/rawbox.rs) with uuid, moov/udta,
 #                            moov/meta, trak/udta and trak/tapt must keep them in its rewrap byte for
-#                            byte, with the same ffprobe tags (gate 8f); the report
+#                            byte, with the same ffprobe tags (gate 8f); a QuickTime .mov with a
+#                            time code track made from the first mix must keep its tmcd packets and
+#                            video timecode tag (8g) and the hdlr box of every track (8h); the report
 #                            is summary.md and fmp4.diff; the caller writes `status` (0 only when
 #                            every gate passed)
 # Binaries on PATH: fmp4w (examples/fmp4w.rs), rawbox (examples/rawbox.rs), isobmff-oracle
@@ -108,17 +110,62 @@ rawcheck() {
   diff $W/raw/a.tags $W/raw/b.tags
 }
 
+# tcsrc: the time code source of gates 8g and 8h: the first mixed file (av01 + AAC) stream-copied
+# into a QuickTime .mov with a time code (ffmpeg writes a `tmcd` track and the video `tref`). It is
+# listed under the name tc__timecode.mp4 (the rewrap's name). Prints "name<TAB>path".
+tcsrc() {
+  mkdir -p $W/tc
+  IFS=$tab read -r n f < $W/mixed || return 0
+  ffmpeg -nostdin -v error -y -i "$f" -map 0 -c copy -timecode 01:00:00:00 -f mov $W/tc/tc.mov \
+    2>> $W/tc/log && printf 'tc__timecode.mp4\t%s\n' $W/tc/tc.mov
+}
+
+# tcid <file>: the track id of the first `tmcd` stream (compact output: fields are key=value, id is
+# hex like 0x3).
+tcid() {
+  ffprobe -v error -show_entries stream=id,codec_tag_string -of compact=p=0 "$1" 2> /dev/null |
+    gawk -F'|' '/codec_tag_string=tmcd/ { for (i = 1; i <= NF; i++) if ($i ~ /^id=/) {
+      sub(/^id=/, "", $i); print strtonum($i); exit } }'
+}
+
+# tctag <file>: the `timecode` tag of every stream.
+tctag() { ffprobe -v error -show_entries stream_tags=timecode "$1" 2>&1; }
+
+# tccheck <source> <rewrap>: gate 8g. ffprobe reads the same packets of the `tmcd` track (positions
+# blanked) and the same `timecode` stream tags from both; the source must have them.
+tccheck() {
+  id=$(tcid "$1")
+  [ -n "$id" ] || { echo "the time code source has no tmcd stream"; return; }
+  [ -f "$2" ] || { echo "fmp4w did not rewrap the time code source"; return; }
+  packets "$1" $W/t/a "$id" > $W/tc/a.txt
+  packets "$2" $W/t/b "$id" > $W/tc/b.txt
+  [ -s $W/tc/a.txt ] || echo "ffprobe: the source has no tmcd packets (track $id)"
+  diff $W/tc/a.txt $W/tc/b.txt
+  tctag "$1" > $W/tc/a.tag; tctag "$2" > $W/tc/b.tag
+  grep -q '^TAG:timecode=01:00:00:00$' $W/tc/a.tag || echo "ffprobe: the source has no timecode tag"
+  diff $W/tc/a.tag $W/tc/b.tag
+}
+
+# hdlrcheck <source> <rewrap>: gate 8h. The whole hdlr box of every track (rawbox hdlr, by track id)
+# is the same, and the source has a tmcd one.
+hdlrcheck() {
+  rawbox hdlr "$1" > $W/tc/a.hdlr && rawbox hdlr "$2" > $W/tc/b.hdlr || { echo "rawbox hdlr failed"; return; }
+  grep -q 746d6364 $W/tc/a.hdlr || echo "the time code source has no tmcd hdlr"
+  diff $W/tc/a.hdlr $W/tc/b.hdlr
+}
+
 full() {
   REP=$1 bad=0
   rm -rf $W; mkdir -p "$REP" $W/out $W/m $W/t
   corpus > $W/files
   mixes > $W/mixed; cat $W/mixed >> $W/files
   rawsrc > $W/rawsrc; cat $W/rawsrc >> $W/files
+  tcsrc > $W/tcsrc; cat $W/tcsrc >> $W/files
   total=0 rewrapped=0 equal=0 skipped=0 undecodable=0 audio=0 dropped=0 noraw=0
   mixed=$(wc -l < $W/mixed); mixed=$((mixed + 0))
   MIN_AUDIO=${FMP4_MIN_AUDIO:-1}
   : > $W/d-fmp4w; : > $W/d-packets; : > $W/d-stderr; : > $W/d-decode; : > $W/d-diff; : > $W/d-gate5
-  : > $W/d-audio
+  : > $W/d-audio; : > $W/d-tc; : > $W/d-hdlr
   : > $W/skip-reasons
   # The loop reads $W/files on stdin: every ffmpeg in it needs -nostdin, or ffmpeg reads the next
   # file names as key commands (it cut "raw_" from raw__synthetic.mp4 and can skip a file).
@@ -191,6 +238,19 @@ full() {
     { echo "no synthetic raw-box source was built and rewrapped"; head -n 20 $W/raw/log 2> /dev/null; } > $W/d-raw
   fi
 
+  # (g) the tmcd packets and timecode tags, (h) the hdlr boxes, of the time code source.
+  if [ -s $W/tcsrc ]; then
+    tccheck $W/tc/tc.mov $W/out/tc__timecode.mp4 > $W/d-tc 2>&1
+    if [ -f $W/out/tc__timecode.mp4 ]; then
+      hdlrcheck $W/tc/tc.mov $W/out/tc__timecode.mp4 > $W/d-hdlr 2>&1
+    else
+      echo "fmp4w did not rewrap the time code source" > $W/d-hdlr
+    fi
+  else
+    { echo "no time code source was built"; head -n 20 $W/tc/log 2> /dev/null; } > $W/d-tc
+    echo "no time code source was built" > $W/d-hdlr
+  fi
+
   [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
   [ "$audio" -ge "$MIN_AUDIO" ] ||
     echo "only $audio rewraps with audio compared, want at least $MIN_AUDIO" >> $W/d-cover
@@ -221,9 +281,11 @@ full() {
   gate "8d gate 5 on the rewraps" $W/d-gate5
   gate "8e audio packets of source and rewrap equal" $W/d-audio
   gate "8f raw boxes, tapt and ffprobe tags of the synthetic source kept" $W/d-raw
+  gate "8g tmcd packets and timecode tags of the time code source equal" $W/d-tc
+  gate "8h hdlr boxes of every track of the time code source equal" $W/d-hdlr
   gate "8 coverage: equal decodes >= $MIN, audio compares >= $MIN_AUDIO" $W/d-cover
   : > $W/all.diff
-  for d in d-fmp4w d-packets d-stderr d-decode d-diff d-gate5 d-audio d-raw d-cover; do
+  for d in d-fmp4w d-packets d-stderr d-decode d-diff d-gate5 d-audio d-raw d-tc d-hdlr d-cover; do
     [ -s $W/$d ] && { echo "=== $d"; cat $W/$d; } >> $W/all.diff
   done
   if [ -s $W/all.diff ]; then
