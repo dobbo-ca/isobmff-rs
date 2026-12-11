@@ -8,6 +8,7 @@ use std::io::{Read, Seek, Write};
 use std::sync::atomic::AtomicBool;
 
 use crate::budget::Budget;
+use crate::mp4a;
 use crate::write::{Out, check_av1c, colr_nclx, too_big};
 use crate::{
     ApertureDim, Clap, Edit, Error, Extent, Limit, Limits, Movie, Nclx, RawBoxes, Sample, Track,
@@ -271,8 +272,8 @@ impl CopiedTrack {
     /// `"sample entry"` for an audio entry other than `mp4a`, `"track entry"` for a `meta` entry
     /// other than `mebx` or a `tmcd` entry other than `tmcd`; `"track box"` for a track with a
     /// box outside the list above, in another parent, or with another number of media headers;
-    /// `"wave"` for a version 0 entry with a `wave` child, and for a QuickTime entry that the
-    /// copy cannot write as version 0 `"mp4a version"`, `"mp4a size"`, `"mp4a reserved"`,
+    /// `"wave"` for a version 0 entry with a `wave` child, and for an entry of another version that
+    /// the copy cannot write as version 0 `"mp4a version"`, `"mp4a size"`, `"mp4a reserved"`,
     /// `"mp4a revision"`, `"mp4a vendor"`, `"mp4a sample size"`, `"mp4a compression id"`,
     /// `"mp4a packet size"`, `"mp4a v2 fields"`, `"mp4a esds count"`, `"mp4a children"`,
     /// `"mp4a flags"`, `"mp4a channel count"` or `"mp4a rate"`; `"sdtp"`, `"padb"`,

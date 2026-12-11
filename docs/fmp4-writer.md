@@ -49,6 +49,7 @@ pub fn video_flags(sync: bool, intra: bool, unreferenced: bool) -> u32;
 pub struct CopiedTrack { /* owned: tkhd, mdhd payloads; hdlr, entry, sgpd boxes; sbgp runs; offset edit; start */ }
 impl CopiedTrack {
     pub fn read<R: Read + Seek>(movie: &Movie, track: &Track, r: R, limits: &Limits, cancel: &AtomicBool) -> Result<Self, Error>;
+    pub fn entry(&self) -> &[u8];  // the `mp4a`, `mebx` or `tmcd` entry the copy carries
 }
 
 pub struct RawHead { /* owned: whole boxes of the file, moov and each trak level */ }
