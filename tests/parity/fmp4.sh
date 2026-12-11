@@ -185,7 +185,12 @@ full() {
   if [ -s $W/rawsrc ] && [ -f $W/out/raw__synthetic.mp4 ]; then
     rawcheck $W/raw/synthetic.mp4 $W/out/raw__synthetic.mp4 > $W/d-raw 2>&1
   else
-    { echo "no synthetic raw-box source was built and rewrapped"; head -n 20 $W/raw/log 2> /dev/null; } > $W/d-raw
+    {
+      echo "no synthetic raw-box source was built and rewrapped"
+      echo "rawsrc: $(cat $W/rawsrc 2> /dev/null | od -c | head -n 3)"
+      ls -la $W/raw $W/out 2>&1 | grep -e raw -e synthetic -e total
+      head -n 20 $W/raw/log 2> /dev/null
+    } > $W/d-raw
   fi
 
   [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
