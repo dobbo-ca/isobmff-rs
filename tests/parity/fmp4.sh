@@ -120,6 +120,8 @@ full() {
   : > $W/d-fmp4w; : > $W/d-packets; : > $W/d-stderr; : > $W/d-decode; : > $W/d-diff; : > $W/d-gate5
   : > $W/d-audio
   : > $W/skip-reasons
+  # The loop reads $W/files on stdin: every ffmpeg in it needs -nostdin, or ffmpeg reads the next
+  # file names as key commands (it cut "raw_" from raw__synthetic.mp4 and can skip a file).
   while IFS=$tab read -r n f; do
     total=$((total + 1))
     reason=$(fmp4w "$f" "$W/out/$n" 2> $W/err); rc=$?
@@ -144,8 +146,8 @@ full() {
     # (e) the same audio packets (times, sizes, hashes), when the rewrap carries audio.
     if [ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$W/out/$n" 2> /dev/null)" ]; then
       audio=$((audio + 1))
-      ffmpeg -v error -i "$f" -map 0:a -c copy -f framemd5 - > $W/a.fmd5 2> /dev/null
-      ffmpeg -v error -i "$W/out/$n" -map 0:a -c copy -f framemd5 - > $W/b.fmd5 2> /dev/null
+      ffmpeg -nostdin -v error -i "$f" -map 0:a -c copy -f framemd5 - > $W/a.fmd5 2> /dev/null
+      ffmpeg -nostdin -v error -i "$W/out/$n" -map 0:a -c copy -f framemd5 - > $W/b.fmd5 2> /dev/null
       if [ ! -s $W/b.fmd5 ] || ! cmp -s $W/a.fmd5 $W/b.fmd5; then
         { echo "=== $n (audio)"; diff $W/a.fmd5 $W/b.fmd5 | head -n 40; } >> $W/d-audio
       fi
@@ -155,10 +157,10 @@ full() {
       case $n in mix__*) echo "$n${tab}$(grep '^audio not copied' $W/err | head -n 1)" >> $W/d-audio ;; esac
     fi
     # (c) the same decoded frames.
-    ffmpeg -v error -i "$f" -map "0:i:$id" -f md5 - > $W/a.md5 2> /dev/null || {
+    ffmpeg -nostdin -v error -i "$f" -map "0:i:$id" -f md5 - > $W/a.md5 2> /dev/null || {
       undecodable=$((undecodable + 1)); continue
     }
-    ffmpeg -v error -i "$W/out/$n" -map "0:i:$id" -f md5 - > $W/b.md5 2> $W/err || {
+    ffmpeg -nostdin -v error -i "$W/out/$n" -map "0:i:$id" -f md5 - > $W/b.md5 2> $W/err || {
       echo "$n${tab}the rewrap does not decode: $(head -n 1 $W/err)" >> $W/d-decode; continue
     }
     if cmp -s $W/a.md5 $W/b.md5; then
