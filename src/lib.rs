@@ -136,10 +136,21 @@
 //! # Ok::<(), isobmff::Error>(())
 //! ```
 //!
+//! # Writing fragmented MP4
+//!
+//! [`MovieWriter`] writes an `av01` track as a fragmented MP4 file (ISO/IEC 14496-12 8.8,
+//! AV1-ISOBMFF): the caller pushes samples and cuts fragments, each written at once to a
+//! `Write` sink as `moof` + `mdat`; [`MovieWriter::finish`] returns the head (`ftyp`, `moov`,
+//! `sidx`), and the file is the head, then the body. The track headers (`mvhd`, `tkhd`,
+//! `mdhd`, `hdlr`) are the source's ([`Movie::mvhd`], [`Track::mdhd`], ...), with the durations
+//! written anew. The memory is one fragment plus 8 bytes per fragment, charged to `max_alloc`.
+//! See `docs/fmp4-writer.md` and the example on [`MovieWriter`].
+//!
 //! # Resource limits
 //!
-//! `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie` and the sample walks of
-//! [`Track`] take [`Limits`] and a cancel flag (`&AtomicBool`); the `Heif` graph accessors work on the already-bounded graph.
+//! `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of
+//! [`Track`], [`write_avif`] and [`MovieWriter::new`] take [`Limits`] and a cancel flag
+//! (`&AtomicBool`); the `Heif` graph accessors work on the already-bounded graph.
 //!
 //! - `max_alloc` (default 256 MiB) is the enforced peak of the working memory of one call: each
 //!   buffer whose size comes from the input (items, properties, references, extents, the copy of
@@ -151,7 +162,7 @@
 //!   call runs on the calling thread for every value, including 1.
 //! - The structural caps (`max_boxes`, `max_depth`, `max_items`, `max_properties`,
 //!   `max_references`, `max_extents`, `max_grid_tiles`, `max_pixels`, `max_meta_bytes`,
-//!   `max_metadata_bytes`, `max_moov_bytes`) each give [`Error::LimitExceeded`] with their own [`Limit`]. The
+//!   `max_metadata_bytes`, `max_moov_bytes`, `max_fragments`) each give [`Error::LimitExceeded`] with their own [`Limit`]. The
 //!   defaults are far above every real phone and camera file.
 //! - Set the cancel flag from another thread to stop a call: it returns [`Error::Cancelled`].
 //!   The flag is checked every 1024 boxes, before each item is read, at each refill of a window
@@ -189,6 +200,7 @@ mod meta;
 mod metadata;
 mod mini;
 mod movie;
+mod movie_write;
 mod props;
 pub mod transform;
 mod write;
@@ -211,6 +223,7 @@ pub use movie::{
     Sample, SampleEntry, Samples, Track, VideoEntry, parse_movie, read_movie,
 };
 pub use movie::{ApertureDim, BoxFacts, MetaBox, MetaForm, RawBoxes, Tapt, children};
+pub use movie_write::{Av1Track, MovieSpec, MovieWriter, TrackHeader, WriteSample, video_flags};
 pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, Rect};
 pub use transform::{
     Chroma, Plane, Planes, Samples as PlaneSamples, apply_transforms, transformed_size,

@@ -1,0 +1,139 @@
+#!/bin/sh
+# Fragmented MP4 writer oracle of isobmff-rs (docs/parity.md, "Fragmented MP4 writer"). CI only,
+# called by .github/ci/Dockerfile (stage `fmp4`) from the repo root:
+#   fmp4.sh <report-dir>     every corpus file with an `av01` track that examples/fmp4w.rs can
+#                            represent is rewritten with isobmff::MovieWriter; ffprobe must read the
+#                            same packets from the source and the rewrap, without errors, ffmpeg must
+#                            decode both to the same frames, and the rewraps go through gate 5
+#                            (isobmff-oracle mp4 against ffprobe); the report is summary.md and
+#                            fmp4.diff; the caller writes `status` (0 only when every gate passed)
+# Binaries on PATH: fmp4w (examples/fmp4w.rs), isobmff-oracle (examples/oracle.rs), ffprobe,
+# ffmpeg and gawk. The corpus is the BuildKit cache mount of fetch.sh at /data, as in run.sh.
+# Environment: FMP4_MIN_EQUAL (default 3): the least number of files whose decoded frames are
+# compared and equal, so a decoder that did not work fails the gate instead of passing it empty.
+set -u
+export LC_ALL=C
+W=/work-fmp4
+D=${DATA:-/data}
+LIST=${DATA_LIST:-/data.list}
+MIN=${FMP4_MIN_EQUAL:-3}
+tab=$(printf '\t')
+
+# gate <label> <diff-file>: an empty or missing diff passes.
+gate() {
+  lines=$(cat "$2" 2>/dev/null | wc -l); lines=$((lines + 0))
+  if [ "$lines" -eq 0 ]; then
+    echo "| $1 | ok |" >> "$REP/summary.md"; rm -f "$2"
+  else
+    echo "| $1 | FAIL, $lines diff lines |" >> "$REP/summary.md"; bad=1
+  fi
+}
+
+# Every corpus file: "name<TAB>path", name = path under the source with / as __.
+corpus() {
+  while IFS=$tab read -r name key; do
+    find "$D/v/$key/$name" -type f | while IFS= read -r f; do
+      n=$(printf '%s' "${f#"$D/v/$key/"}" | sed 's#/#__#g')
+      printf '%s\t%s\n' "$n" "$f"
+    done
+  done < "$LIST" | sort
+}
+
+# packets <file> <tmp> <id>: the `s` and `at` lines of ffprobe-tracks.sh for track <id>, with the
+# byte position (field 4 of `s`) blanked: the rewrap moves every sample.
+packets() {
+  sh tests/parity/ffprobe-tracks.sh "$1" "$2" |
+    awk -v id="$3" '($1 == "s" || $1 == "at") && $2 == id { if ($1 == "s") $4 = "-"; print }'
+}
+
+full() {
+  REP=$1 bad=0
+  rm -rf $W; mkdir -p "$REP" $W/out $W/m $W/t
+  corpus > $W/files
+  total=0 rewrapped=0 equal=0 skipped=0 undecodable=0
+  : > $W/d-fmp4w; : > $W/d-packets; : > $W/d-stderr; : > $W/d-decode; : > $W/d-diff; : > $W/d-gate5
+  : > $W/skip-reasons
+  while IFS=$tab read -r n f; do
+    total=$((total + 1))
+    reason=$(fmp4w "$f" "$W/out/$n" 2> $W/err); rc=$?
+    case $rc in
+      0) ;;
+      10) skipped=$((skipped + 1)); echo "${reason#skip"$tab"}" >> $W/skip-reasons; continue ;;
+      *) echo "$n${tab}fmp4w failed: $(head -n 1 $W/err)" >> $W/d-fmp4w; rm -f "$W/out/$n"; continue ;;
+    esac
+    rewrapped=$((rewrapped + 1))
+    id=$(ffprobe -v error -show_entries stream=id -of csv=p=0 "$W/out/$n" 2> /dev/null | head -n 1)
+    id=$((${id:-0} + 0))
+    # (a) the same packets, (b) no ffprobe error on the rewrap.
+    packets "$f" $W/t/a "$id" > $W/a.txt
+    packets "$W/out/$n" $W/t/b "$id" > $W/b.txt
+    if [ ! -s $W/b.txt ] || ! cmp -s $W/a.txt $W/b.txt; then
+      { echo "=== $n (track $id)"; diff $W/a.txt $W/b.txt | head -n 40; } >> $W/d-packets
+    fi
+    if [ "$(cat $W/t/b.rc)" != 0 ] || [ -s $W/t/b.err ]; then
+      { echo "=== $n"; head -n 10 $W/t/b.err; } >> $W/d-stderr
+    fi
+    # (c) the same decoded frames.
+    ffmpeg -v error -i "$f" -map "0:i:$id" -f md5 - > $W/a.md5 2> /dev/null || {
+      undecodable=$((undecodable + 1)); continue
+    }
+    ffmpeg -v error -i "$W/out/$n" -map "0:i:$id" -f md5 - > $W/b.md5 2> $W/err || {
+      echo "$n${tab}the rewrap does not decode: $(head -n 1 $W/err)" >> $W/d-decode; continue
+    }
+    if cmp -s $W/a.md5 $W/b.md5; then
+      equal=$((equal + 1))
+    else
+      echo "$n${tab}decoded frames differ" >> $W/d-diff
+    fi
+  done < $W/files
+
+  # (d) gate 5 on the rewraps: the tracks of isobmff-rs against ffprobe.
+  isobmff-oracle mp4 $W/out $W/m 2> $W/m.err || echo "isobmff-oracle mp4 failed" >> $W/d-gate5
+  for p in $W/out/*; do
+    [ -f "$p" ] || continue
+    n=${p##*/}
+    sh tests/parity/ffprobe-tracks.sh "$p" $W/t/g > $W/t/g.txt 2> /dev/null
+    fe=0
+    [ "$(cat $W/t/g.rc 2> /dev/null)" = 0 ] || fe=1
+    [ ! -s $W/t/g.err ] || fe=1
+    gawk -M -v fferr=$fe -f tests/parity/mp4cmp.awk "$W/m/$n/tracks.txt" $W/t/g.txt > $W/d1 2>&1
+    [ ! -s $W/d1 ] || { echo "=== $n"; head -n 40 $W/d1; } >> $W/d-gate5
+  done
+
+  [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
+  {
+    echo "## isobmff-rs fragmented MP4 writer: rewrap parity"; echo
+    ffprobe -version | head -n 1; echo
+    echo "| quantity | count |"; echo "|---|---|"
+    echo "| corpus files | $total |"
+    echo "| skipped, no av01 track or not representable | $skipped |"
+    echo "| rewrapped | $rewrapped |"
+    echo "| source not decodable by ffmpeg, not compared | $undecodable |"
+    echo "| decoded frames equal | $equal |"
+    if [ -s $W/skip-reasons ]; then
+      echo; echo "skipped files by reason:"; echo; echo "| reason | files |"; echo "|---|---|"
+      sort $W/skip-reasons | uniq -c | while read -r c r; do echo "| $r | $c |"; done
+    fi
+    echo; echo "| gate | result |"; echo "|---|---|"
+  } > "$REP/summary.md"
+  gate "8 fmp4w wrote every file it did not skip" $W/d-fmp4w
+  gate "8a ffprobe packets of source and rewrap equal" $W/d-packets
+  gate "8b ffprobe reads the rewraps without errors" $W/d-stderr
+  gate "8c ffmpeg decodes the rewraps" $W/d-decode
+  gate "8c decoded source equals decoded rewrap" $W/d-diff
+  gate "8d gate 5 on the rewraps" $W/d-gate5
+  gate "8 coverage: equal decodes >= $MIN" $W/d-cover
+  : > $W/all.diff
+  for d in d-fmp4w d-packets d-stderr d-decode d-diff d-gate5 d-cover; do
+    [ -s $W/$d ] && { echo "=== $d"; cat $W/$d; } >> $W/all.diff
+  done
+  if [ -s $W/all.diff ]; then
+    { echo; echo "first 100 diff lines:"; echo; head -n 100 $W/all.diff | sed 's/^/    /'; } >> "$REP/summary.md"
+    head -n 5000 $W/all.diff > "$REP/fmp4.diff"
+  fi
+  rm -rf $W
+  return $bad
+}
+
+[ $# -eq 1 ] || { echo "usage: fmp4.sh <report-dir>" >&2; exit 2; }
+full "$1"

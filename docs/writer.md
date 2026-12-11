@@ -127,7 +127,7 @@ before each item is copied. See docs/limits.md.
   not part of the contract above.
 - **gain maps** (`tmap`): a gain map is an HDR image pair with its own metadata (docs/gainmap.md),
   not one still.
-- **image sequences** (`moov`, `avis`): a different file structure (tracks), not a still.
+- **image sequences** (`moov`, `avis`): a different file structure (tracks), not a still. `MovieWriter` writes an `av01` track as a fragmented MP4 (docs/fmp4-writer.md).
 - **`mini`**: the compact header is a draft that readers support unevenly; the `meta` form is read
   everywhere.
 - **depth maps, layers (`a1op`, `lsel`, `a1lx`), HDR properties (`clli`, `mdcv`)**: not in the

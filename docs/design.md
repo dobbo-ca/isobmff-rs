@@ -53,6 +53,8 @@ src/
   graph.rs      Image, ImageKind, Transform, Aux, GainMap, the item graph API
   metadata.rs   Exif / XMP item extraction
   movie/        MP4/MOV tracks: moov, sample tables kept as ranges, the sample walk (see "MP4/MOV tracks")
+  write.rs      write_avif: still-image AVIF writer (docs/writer.md)
+  movie_write.rs  MovieWriter: fragmented MP4 writer of an av01 track (docs/fmp4-writer.md)
 ```
 
 ## Input model
@@ -378,7 +380,7 @@ pub struct Image {
 
 ## MP4/MOV tracks (`movie/`)
 
-isobmff-rs finds keyframes in MP4, MOV, 3GP and AVIS image sequences, so that hevc-rs and av1-rs can decode one and Drive can build a thumbnail. For a track it gives the codec configuration and the byte ranges of its first N sync samples, or of the sync sample nearest a time. It decodes no samples. `parse` and `read` (the HEIF item graph) are unchanged: `moov` stays "noted" there. A caller who wants both the item graph and the tracks of an AVIS file calls both. It reads `moov` and the movie fragments (`moof`) of fragmented files ("Fragmented MP4", below); `mvex` sets `Movie::fragmented`.
+isobmff-rs finds keyframes in MP4, MOV, 3GP and AVIS image sequences, so that hevc-rs and av1-rs can decode one and a caller can build a thumbnail. For a track it gives the codec configuration and the byte ranges of its first N sync samples, or of the sync sample nearest a time. It decodes no samples. `parse` and `read` (the HEIF item graph) are unchanged: `moov` stays "noted" there. A caller who wants both the item graph and the tracks of an AVIS file calls both. It reads `moov` and the movie fragments (`moof`) of fragmented files ("Fragmented MP4", below); `mvex` sets `Movie::fragmented`.
 
 ```rust
 // The byte ranges of the first 3 keyframes of the video track.
@@ -407,6 +409,7 @@ pub fn read_movie<R: Read + Seek>(r: R, limits: &Limits, cancel: &AtomicBool) ->
 pub struct Movie {
     pub ftyp: Option<Ftyp>,                  // None: QuickTime file without ftyp
     pub timescale: u32, pub duration: u64,   // mvhd (v0 fields widened); 0 without mvhd
+    pub mvhd: Extent,                        // mvhd payload; empty without mvhd
     pub tracks: Vec<Track>,                  // trak order
     pub fragmented: bool,                    // moov has mvex
     pub other_boxes: Vec<(FourCc, Extent)>,  // every top-level box and moov child not parsed, whole box, file order; moof children last
@@ -432,6 +435,7 @@ pub struct Track {
     pub width: u32, pub height: u32,         // tkhd, raw 16.16 fixed point
     pub handler: FourCc,                     // mdia/hdlr handler_type
     pub timescale: u32, pub duration: u64,   // mdhd; timescale 0 is kept, callers check it before dividing
+    pub mdhd: Extent,                        // mdhd payload
     pub entries: Vec<SampleEntry>,           // stsd children, index i+1 = sample description index
     pub edits: Vec<Edit>,                    // elst entries, empty without elst
     pub sample_count: u64,                   // stsz/stz2 count + every fragment run count
@@ -641,6 +645,7 @@ variant: `Error::LimitExceeded(Limit::X)`.
 | `max_meta_bytes` | 64 MiB | size of the `meta` or `mini` box that `read` copies, and of each top-level `meta` or `udta` box that `read_movie` copies to scan | - |
 | `max_metadata_bytes` | 64 MiB | one Exif or XMP item (bytes) that `metadata()` returns | max_memory_block_size 4 GiB |
 | `max_moov_bytes` | 64 MiB | size of the `moov` box, of each `moof` box (and of the `ftyp` payload) that `read_movie` copies | - |
+| `max_fragments` | 43 200 | fragments one `MovieWriter` writes (capped at 65 535, the `sidx` reference count) | - |
 
 Why these values: real phone files have 48 dimg references from one grid (iPhone 48 MP, 8 x 6
 tiles of 512), plus thumbnails, depth, gain map and its own grid; 200 MP phone files have about
@@ -701,7 +706,7 @@ Spec of the oracle output: docs/parity.md. Summary:
 
 - `read<R: Read + Seek>(r: R, ..)` takes the reader by value; pass `&mut reader` to keep it.
 - `Limit` has one variant per `Limits` field: `Alloc`, `Boxes`, `Depth`, `Items`, `Properties`,
-  `References`, `Extents`, `GridTiles`, `Pixels`, `MetaBytes`, `MetadataBytes`, `MoovBytes`; `class()` gives
+  `References`, `Extents`, `GridTiles`, `Pixels`, `MetaBytes`, `MetadataBytes`, `MoovBytes`, `Fragments`; `class()` gives
   `limit-` plus the kebab-case name. `max_pixels` is copied into the `Heif` and checked by
   `Heif::image`; `max_properties` caps associations at 16 times its value.
 - `Image::width`/`height` are 0 when the image has no `ispe`; `display_size()` is then `None`.

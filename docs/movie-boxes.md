@@ -149,6 +149,10 @@ runs past EOF, trailing vendor bytes shorter than a header) sets it to the rest 
 box that runs past EOF before `moov` stays `Truncated`, as today. The caller's container rule (top-level boxes
 tile the file, nothing trails) is `tail.is_none()`.
 
+`Movie::mvhd: Extent` (empty, offset and length 0, without `mvhd`) and `Track::mdhd: Extent` are the payloads of
+`mvhd` and `mdhd`, like `Track::tkhd`. A copy that keeps the source headers passes these bytes to the fragmented
+MP4 writer (docs/fmp4-writer.md), which writes the durations anew.
+
 ### Layouts
 
 - `udta`, `uuid`, `tref`: not parsed; the extent is the product. A `moov/udta` or `trak/udta` is walked by the

@@ -27,6 +27,8 @@ pub enum Limit {
     MetadataBytes,
     /// [`Limits::max_moov_bytes`](crate::Limits::max_moov_bytes).
     MoovBytes,
+    /// [`Limits::max_fragments`](crate::Limits::max_fragments).
+    Fragments,
 }
 
 /// Every error of this crate. Limit errors are one variant with a [`Limit`] so a caller can
@@ -60,7 +62,8 @@ pub enum Error {
     Cancelled,
     /// The reader of [`read`](crate::read), [`read_movie`](crate::read_movie) or a sample walk of
     /// a `Track` failed (the kind of the I/O error; an early end of
-    /// the file is [`Error::Truncated`] instead).
+    /// the file is [`Error::Truncated`] instead), or the body sink of a
+    /// [`MovieWriter`](crate::MovieWriter) failed (the kind of its error, as is).
     Io(std::io::ErrorKind),
 }
 
@@ -110,6 +113,7 @@ impl Error {
                 Limit::MetaBytes => "limit-meta-bytes",
                 Limit::MetadataBytes => "limit-metadata-bytes",
                 Limit::MoovBytes => "limit-moov-bytes",
+                Limit::Fragments => "limit-fragments",
             },
             Self::OutOfMemory => "out-of-memory",
             Self::Cancelled => "cancelled",
