@@ -272,7 +272,7 @@ impl CopiedTrack {
         }
         for (kind, _) in &track.other_boxes {
             if let Some(name) = NOT_COPIED.iter().find(|n| n.as_bytes() == kind.0) {
-                return Err(Error::Unsupported(*name));
+                return Err(Error::Unsupported(name));
             }
         }
         let frag = track

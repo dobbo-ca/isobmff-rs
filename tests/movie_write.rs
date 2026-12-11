@@ -1085,7 +1085,7 @@ fn copy_edits_unsupported() {
     // E' past u64, and S + E' past u64.
     let big = [empty_edit(u64::MAX), edit(1, 0)];
     assert_eq!(copy_edits(&big, 0, 0, 10, 2, 1), timing);
-    let max = [empty_edit(u64::MAX), edit(1, 0)];
+    let max = [empty_edit(u64::MAX), edit(0, 0)];
     assert_eq!(copy_edits(&max, 1, 0, 10, 1, 1), timing);
 }
 
