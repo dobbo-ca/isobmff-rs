@@ -10,6 +10,7 @@ use crate::budget::Budget;
 const V0: usize = 36;
 
 const VERSION: Error = Error::Unsupported("mp4a version");
+const SIZE: Error = Error::Unsupported("mp4a size");
 const CHILDREN: Error = Error::Unsupported("mp4a children");
 const COUNT: Error = Error::Unsupported("mp4a esds count");
 const FLAGS: Error = Error::Unsupported("mp4a flags");
@@ -20,6 +21,8 @@ const RATE: Error = Error::Unsupported("mp4a rate");
 /// version 0 without a `wave` child, else the rewrite of version 1 or 2, charged to `budget`.
 pub(crate) fn written(budget: &Budget<'_>, b: Vec<u8>) -> Result<Vec<u8>, Error> {
     let start = match u16_at(&b, 16) {
+        // Shorter than its fixed part: not an entry a reader can use.
+        Some(0) if b.len() < V0 => return Err(SIZE),
         Some(0) => {
             no_wave(&b)?;
             return Ok(b);
@@ -28,7 +31,7 @@ pub(crate) fn written(budget: &Budget<'_>, b: Vec<u8>) -> Result<Vec<u8>, Error>
         Some(2) => 72,
         _ => return Err(VERSION),
     };
-    let children = b.get(start..).ok_or(Error::Unsupported("mp4a size"))?;
+    let children = b.get(start..).ok_or(SIZE)?;
     let v2 = start == 72;
     fixed_fields(&b, v2)?;
     let esds = find_esds(children)?;
@@ -55,7 +58,7 @@ pub(crate) fn written(budget: &Budget<'_>, b: Vec<u8>) -> Result<Vec<u8>, Error>
         out.extend_from_slice(if kind == *b"wave" { esds } else { whole });
         rest = next;
     }
-    let size = u32::try_from(out.len()).map_err(|_| Error::Unsupported("mp4a size"))?;
+    let size = u32::try_from(out.len()).map_err(|_| SIZE)?;
     if let Some(s) = out.first_chunk_mut::<4>() {
         *s = size.to_be_bytes();
     }
@@ -386,6 +389,8 @@ mod tests {
         let cut = |b: Vec<u8>, n: usize| bx(b"mp4a", &[&b[8..n]]);
         refused(cut(v1(&[]), 51), "mp4a size");
         refused(cut(v2(0, &[]), 71), "mp4a size");
+        refused(cut(v0(2, 48000, &[]), 35), "mp4a size");
+        refused(cut(v0(2, 48000, &[]), 18), "mp4a size");
         for (at, bytes, what) in [
             (13, &[1][..], "mp4a reserved"),
             (19, &[1][..], "mp4a revision"),

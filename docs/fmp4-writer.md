@@ -307,7 +307,7 @@ It accepts only what has been checked to play, and QuickTime `mp4a` entries (bel
 | a `meta` entry other than `mebx`, a `tmcd` entry other than `tmcd` | `Unsupported("track entry")` |
 | a track with a box outside the list above or in another parent, with several media headers, or, for `meta` and `tmcd`, with none | `Unsupported("track box")` |
 | an `mp4a` of QuickTime version 1 or 2 that cannot be written as version 0 (below), and any other version (the 14496-12 12.2.3.2 `AudioSampleEntryV1` included) | `Unsupported("mp4a ...")` |
-| a version 0 `mp4a` with a `wave` child | `Unsupported("wave")` |
+| a version 0 `mp4a` with a `wave` child, one shorter than its 36 fixed bytes | `Unsupported("wave")`, `Unsupported("mp4a size")` |
 | `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` in the track or its fragments | `Unsupported("<type>")` |
 | `sgpd` or `sbgp` in a `traf` of the source | `Unsupported("fragment sample groups")` |
 | an `sbgp` `group_description_index` above 0xFFFF (legal in `stbl`, read as fragment-local in a `traf`) | `Unsupported("group index")` |
