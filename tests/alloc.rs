@@ -260,6 +260,7 @@ fn writer_peak(n: usize) -> usize {
             amve: None,
             clap: None,
         },
+        audio: &[],
     };
     let data = vec![7u8; 1000];
     let c = AtomicBool::new(false);

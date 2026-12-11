@@ -52,7 +52,7 @@ let file = write_avif(&image, &limits, &cancel)?;
 
 ## Writing fragmented MP4
 
-`MovieWriter` writes an `av01` track as a fragmented MP4 (ISO/IEC 14496-12 movie fragments, AV1-ISOBMFF): each fragment (`moof` + `mdat`) goes to a `Write` sink as soon as you cut it, and `finish` returns the head (`ftyp`, `moov`, `sidx`); the file is the head, then the body. The track headers are the source's (`Movie::mvhd`, `Track::tkhd`, `Track::mdhd`, `Track::hdlr`) with the durations written anew. It holds one fragment plus 8 bytes per fragment, charged to `max_alloc`. Contract, layout and rules: [docs/fmp4-writer.md](docs/fmp4-writer.md).
+`MovieWriter` writes an `av01` track as a fragmented MP4 (ISO/IEC 14496-12 movie fragments, AV1-ISOBMFF): each fragment (`moof` + `mdat`) goes to a `Write` sink as soon as you cut it, and `finish` returns the head (`ftyp`, `moov`, `sidx`); the file is the head, then the body. The track headers are the source's (`Movie::mvhd`, `Track::tkhd`, `Track::mdhd`, `Track::hdlr`) with the durations written anew. AAC (`mp4a`) tracks of the source are copied next to the video: `CopiedTrack::read` takes their entry, `hdlr`, sample groups and edit list, and `WriteSample::copy` converts each source sample. `copy_edits` gives the video edit list when the copy's decode times are shifted. The writer holds one fragment (all tracks) plus 8 bytes per fragment, charged to `max_alloc`. Contract, layout and rules: [docs/fmp4-writer.md](docs/fmp4-writer.md).
 
 ```rust
 use isobmff::{MovieWriter, WriteSample, video_flags};
@@ -65,7 +65,7 @@ let (head, body_sink) = w.finish()?;                                   // store 
 
 ## Resource limits
 
-`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `apply_transforms`, `write_avif` and `MovieWriter::new` take `&Limits` and a cancel flag (`&AtomicBool`); there is no unlimited entry point. Each limit returns `Error::LimitExceeded(Limit::...)`; no thread is ever spawned; the cancel flag makes a call return `Error::Cancelled`. Details: [docs/limits.md](docs/limits.md).
+`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `apply_transforms`, `write_avif`, `MovieWriter::new` and `CopiedTrack::read` take `&Limits` and a cancel flag (`&AtomicBool`); there is no unlimited entry point. Each limit returns `Error::LimitExceeded(Limit::...)`; no thread is ever spawned; the cancel flag makes a call return `Error::Cancelled`. Details: [docs/limits.md](docs/limits.md).
 
 | Field | Default | Unit | Error (`Limit::...`) |
 |---|---|---|---|

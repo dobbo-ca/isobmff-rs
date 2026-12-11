@@ -662,6 +662,7 @@ impl<'a> Walk<'a> {
                 length: size,
             },
             dts,
+            duration: u32::try_from(self.time.delta).unwrap_or(u32::MAX),
             cto,
             sync,
             entry: desc,
@@ -729,6 +730,7 @@ impl<'a> Walk<'a> {
                 length: size,
             },
             dts: self.fdts,
+            duration: dur,
             cto,
             // `sample_is_non_sync_sample`.
             sync: flags & 0x0001_0000 == 0,

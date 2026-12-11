@@ -199,6 +199,10 @@ pub struct Sample {
     /// Decode time in the media timescale, no edit list: the samples of `moov` count from 0;
     /// fragment samples continue from `tfdt` when present, else from the end of the previous run.
     pub dts: i64,
+    /// Decode duration in the media timescale: the `stts` delta of the sample (past the last
+    /// `stts` run, the last delta), or the `trun`, `tfhd` or `trex` duration of a fragment
+    /// sample. It is what the file says, not the next sample's `dts` minus this one's.
+    pub duration: u32,
     /// Composition offset (`ctts`, read as signed for both versions), 0 when there is none.
     pub cto: i32,
     /// A sync sample: listed in `stss`, or any sample when there is no `stss`.

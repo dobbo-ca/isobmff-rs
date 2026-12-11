@@ -9,8 +9,11 @@
 //! `av01`, and writes that track again with `isobmff::MovieWriter`: the same sample bytes, decode
 //! times, durations and sync samples, the source `mvhd`, `tkhd`, `mdhd`, `hdlr` and edit list, the
 //! entry's `av1C`, first `nclx` `colr` (or code points 2/2/2 when there is none), `pasp`, `mdcv`,
-//! `clli`, `amve` and `clap`. A fragment starts at every sync sample. The last sample's duration
-//! is what is left of the `mdhd` duration (0 when nothing is left).
+//! `clli`, `amve` and `clap`. The video edit list is passed through unchanged, an empty edit
+//! included; it does not go through `isobmff::copy_edits`. A fragment starts at every sync sample. The last sample's duration
+//! is what is left of the `mdhd` duration (0 when nothing is left). Every `soun` track is copied
+//! with `isobmff::CopiedTrack` and `WriteSample::copy` when all of them can be (none otherwise);
+//! a fragment gets the audio samples whose decode time is before the next fragment's video.
 //!
 //! Exit status: 0 written; 10 skipped, with `skip<TAB><reason>` on stdout, for a file that the
 //! writer does not represent (no `av01` track, composition offsets, a decode time below 0, an
@@ -22,8 +25,8 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 use isobmff::{
-    Av1Track, Colr, Error, Extent, Limits, Movie, MovieSpec, MovieWriter, Nclx, Sample, Track,
-    TrackHeader, WriteSample, video_flags,
+    Av1Track, Colr, CopiedTrack, Error, Extent, Limits, Movie, MovieSpec, MovieWriter, Nclx,
+    Sample, Track, TrackHeader, WriteSample, video_flags,
 };
 
 enum Outcome {
@@ -69,6 +72,37 @@ fn child<'f>(file: &'f [u8], t: &Track, kind: &[u8; 4]) -> Option<&'f [u8]> {
         length: p.range.length.checked_add(8)?,
     };
     slice(file, whole)
+}
+
+/// The samples of a copied audio track, and the next one to push.
+struct Queue {
+    id: u32,
+    timescale: u32,
+    samples: Vec<Sample>,
+    next: usize,
+}
+
+/// Pushes the audio samples whose decode time is before `until` (a time and its timescale), or
+/// all of them.
+fn push_audio(
+    w: &mut MovieWriter<'_, Vec<u8>>,
+    file: &[u8],
+    queues: &mut [Queue],
+    until: Option<(i64, u32)>,
+) -> Result<(), Error> {
+    for q in queues {
+        while let Some(s) = q.samples.get(q.next) {
+            if let Some((t, ts)) = until
+                && i128::from(s.dts) * i128::from(ts) >= i128::from(t) * i128::from(q.timescale)
+            {
+                break;
+            }
+            let data = slice(file, s.range).ok_or(Error::Truncated)?;
+            w.push(q.id, WriteSample::copy(s), data)?;
+            q.next += 1;
+        }
+    }
+    Ok(())
 }
 
 fn av01_track(m: &Movie) -> Option<&Track> {
@@ -157,6 +191,39 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
         .and_then(|d| d.checked_add(first.dts))
         .unwrap_or(i64::MAX);
 
+    // Every `soun` track is copied, or none when one of them cannot be.
+    let sound: Vec<&Track> = movie
+        .tracks
+        .iter()
+        .filter(|a| &a.handler.0 == b"soun")
+        .collect();
+    let copied: Vec<CopiedTrack> = sound
+        .iter()
+        .map(|a| CopiedTrack::read(&movie, a, Cursor::new(&file[..]), &limits, &cancel))
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|e| {
+            eprintln!("audio not copied: {e}");
+            Vec::new()
+        });
+    let mut queues: Vec<Queue> = Vec::new();
+    if !copied.is_empty() {
+        for a in &sound {
+            let mut v = Vec::new();
+            for s in a.samples(Cursor::new(&file[..]), &limits, &cancel) {
+                let Ok(s) = s else {
+                    return Ok(Outcome::Skip("audio-samples"));
+                };
+                v.push(s);
+            }
+            queues.push(Queue {
+                id: a.id,
+                timescale: a.timescale,
+                samples: v,
+                next: 0,
+            });
+        }
+    }
+
     let spec = MovieSpec {
         mvhd,
         video: Av1Track {
@@ -179,6 +246,7 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             amve: child(&file, t, b"amve"),
             clap: video.clap,
         },
+        audio: &copied,
     };
     let mut w = match MovieWriter::new(Vec::new(), &spec, &limits, &cancel) {
         Ok(w) => w,
@@ -192,6 +260,11 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             return Ok(Outcome::Skip("duration"));
         };
         if i > 0 && s.sync {
+            match push_audio(&mut w, &file, &mut queues, Some((s.dts, t.timescale))) {
+                Ok(()) => {}
+                Err(Error::Unsupported(_)) => return Ok(Outcome::Skip("audio")),
+                Err(e) => return Err(format!("push audio: {e}")),
+            }
             w.cut().map_err(|e| format!("cut: {e}"))?;
         }
         let ws = WriteSample {
@@ -207,6 +280,11 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             Err(Error::Unsupported(_)) => return Ok(Outcome::Skip("fragment")),
             Err(e) => return Err(format!("push: {e}")),
         }
+    }
+    match push_audio(&mut w, &file, &mut queues, None) {
+        Ok(()) => {}
+        Err(Error::Unsupported(_)) => return Ok(Outcome::Skip("audio")),
+        Err(e) => return Err(format!("push audio: {e}")),
     }
     let (head, body) = w.finish().map_err(|e| format!("finish: {e}"))?;
     fs::write(output, [head, body].concat()).map_err(|e| format!("write: {e}"))?;

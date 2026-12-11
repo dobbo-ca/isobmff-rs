@@ -1,6 +1,6 @@
 # Limits
 
-`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `write_avif` and `MovieWriter::new` take `&Limits` and a cancel flag; the `Heif` graph accessors do not (they work on the bounded graph). Each cap has its own `Limit` variant;
+`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `write_avif`, `MovieWriter::new` and `CopiedTrack::read` take `&Limits` and a cancel flag; the `Heif` graph accessors do not (they work on the bounded graph). Each cap has its own `Limit` variant;
 exceeding it gives `Error::LimitExceeded(Limit::X)` (`Error::class()`: `limit-` plus the kebab-case
 name, for example `limit-grid-tiles`). Allocations from input sizes are charged to `max_alloc`
 before they happen (`Budget::vec`).
@@ -102,7 +102,8 @@ after the plan and before each item is copied.
 
 `MovieWriter` (docs/fmp4-writer.md) takes `&Limits` and the cancel flag in `new`, and keeps one
 `max_alloc` ledger for its whole life. It charges, before they grow (doubling): the open
-fragment's `trun` records (12 bytes per sample) and sample bytes, given back after each `cut`; the
+fragment's `trun` records (12 bytes per sample) and sample bytes of every track, given back after
+each `cut`; the
 `moof` of a fragment while it is written; one 8-byte `sidx` entry per written fragment; the samples
 of the last second for `btrt` (16 bytes each). `finish` charges the head (the caller's header and
 entry-child bytes, 12 bytes per fragment and 2 KiB). The caller's slices are not charged. So
@@ -110,6 +111,13 @@ entry-child bytes, 12 bytes per fragment and 2 KiB). The caller's slices are not
 (default 43 200, 24 hours of 2-second fragments) caps the fragments; the writer also caps them at
 65 535, the 16-bit `sidx` `reference_count`. The cancel flag is checked in `new`, `push`, `cut`
 and `finish`.
+
+`CopiedTrack::read` takes `&Limits` and the cancel flag: it charges its copies of the audio
+track's headers, entry, `sgpd` boxes and `sbgp` runs (8 bytes each) to `max_alloc`, and
+reads the first sample with the walk of `Track::samples`. That walk has its own `max_alloc`
+budget, not charged with the copies, so the call's peak can reach the copies plus one walk's
+`max_alloc`. The cancel flag is checked per `sgpd`/`sbgp` box and every 4096 `sbgp` runs. The
+result is the caller's; the writer reads it and does not charge it again.
 
 ## Compared with libheif
 

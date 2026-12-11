@@ -1,6 +1,7 @@
 # Fragmented MP4 writer
 
-`isobmff::MovieWriter` (`src/movie_write.rs`) writes an `av01` video track as a fragmented MP4 file
+`isobmff::MovieWriter` (`src/movie_write.rs`) writes an `av01` video track, and the AAC (`mp4a`)
+tracks it copies from the source, as a fragmented MP4 file
 (ISO/IEC 14496-12 8.8 movie fragments, AV1 Codec ISO Media File Format Binding, "AV1-ISOBMFF"). It
 is pure Rust, std only, and takes the same `Limits` and cancel flag as the parser. It does not
 encode and does not look inside the AV1 bitstream.
@@ -33,9 +34,23 @@ pub struct Av1Track<'a> {
     pub clli: Option<&'a [u8]>, pub amve: Option<&'a [u8]>,   // whole boxes, copied byte for byte
     pub clap: Option<Clap>,                        // written from the values
 }
-pub struct MovieSpec<'a> { pub mvhd: &'a [u8], pub video: Av1Track<'a> }  // mvhd: Movie::mvhd payload
+pub struct MovieSpec<'a> {
+    pub mvhd: &'a [u8],                 // Movie::mvhd payload
+    pub video: Av1Track<'a>,
+    pub audio: &'a [CopiedTrack],       // copied mp4a tracks; may be empty
+}
 pub struct WriteSample { pub duration: u32, pub cto: i32, pub flags: u32 }
+impl WriteSample { pub fn copy(s: &Sample) -> Self }  // duration, cto, flags (moov sample: 0 or non-sync)
 pub fn video_flags(sync: bool, intra: bool, unreferenced: bool) -> u32;
+
+pub struct CopiedTrack { /* owned: tkhd, mdhd payloads; hdlr, entry, sgpd boxes; sbgp runs; offset edit; start */ }
+impl CopiedTrack {
+    pub fn read<R: Read + Seek>(movie: &Movie, track: &Track, r: R, limits: &Limits, cancel: &AtomicBool) -> Result<Self, Error>;
+}
+
+pub struct EditCopy { pub shift: u64, pub edits: Vec<Edit> }
+pub fn copy_edits(source: &[Edit], delta: i128, p0: i128, p_end: i128,
+                  ts: u32, mvhd_ts: u32) -> Result<EditCopy, Error>;
 
 impl<'a, W: Write> MovieWriter<'a, W> {
     pub fn new(body: W, spec: &'a MovieSpec<'a>, limits: &Limits, cancel: &'a AtomicBool) -> Result<Self, Error>;
@@ -46,7 +61,8 @@ impl<'a, W: Write> MovieWriter<'a, W> {
 ```
 
 The reader gives the source headers: `Movie::mvhd` and `Track::mdhd` are payload extents, like
-`Track::tkhd`; `Track::hdlr` is the whole box.
+`Track::tkhd`; `Track::hdlr` is the whole box. `Sample::duration` is each sample's decode duration
+as the file states it (`stts`, or `trun`/`tfhd`/`trex`), which `WriteSample::copy` passes on.
 
 ## Caller contract
 
@@ -57,6 +73,12 @@ The reader gives the source headers: `Movie::mvhd` and `Track::mdhd` are payload
   duration is what is left of the presentation and may be 0.
 - **Fragments are the caller's**: `cut` ends the open fragment. Each fragment starts with a sync
   sample (SAP type 1, so a reader can seek to any `sidx` reference).
+- **Audio goes in with the video**: `push` with an audio track id adds the sample to that track's
+  `traf` of the open fragment. Which audio samples go in which fragment is the caller's choice
+  (for example those whose decode time is before the next fragment's first video sample); every
+  fragment needs at least one video sample, so audio left after the last video sample goes in
+  the last fragment, before `finish`. Audio samples are pushed in their decode order, with their
+  source durations (`WriteSample::copy`).
 - **The headers are copied**: `mvhd`, `tkhd` and `mdhd` keep every field of the source (flags,
   creation and modification times, matrix, timescales, language, next track id) except the
   duration, and `tkhd` the width and height. `hdlr` is copied whole.
@@ -69,7 +91,7 @@ After any `Err` the writer is spent: every later call returns `Malformed("writer
 Head:
 
 ```
-ftyp  major 'iso5', minor 0, compatible 'iso5' 'iso6' 'av01'
+ftyp  major 'iso5', minor 0, compatible 'iso5' 'iso6' 'av01'; when a traf has an sbgp: major 'iso6', compatible 'iso6' 'av01'
 moov
   mvhd   source payload, duration = the largest tkhd duration (version 1 only when a time needs 64 bits)
   trak   tkhd (source payload; duration; width and height; version by value)
@@ -80,6 +102,12 @@ moov
                minf: vmhd (version 0, flags 1, graphicsmode and opcolor 0),
                      dinf/dref (1 entry)/'url ' (flags 1: the data is in this file),
                      stbl: stsd (1 entry), stts, stsc, stsz, stco (all empty)
+  trak   per copied audio track, in MovieSpec::audio order:
+         tkhd (source payload; duration), edts/elst (the offset edit) when the source has an edit,
+         mdia: mdhd (source payload; duration = sum of the sample durations), hdlr (copied),
+               minf: smhd (version 0, balance 0), dinf as above,
+                     stbl: stsd (1 entry: the source mp4a entry, copied), stts, stsc, stsz, stco
+                           (all empty), then the source sgpd boxes of stbl (copied, in order)
   mvex   mehd (fragment_duration = the mvhd duration, version by value),
          trex per track (default_sample_description_index 1, other defaults 0)
 sidx  version 0 (1 when the earliest presentation time needs 64 bits), reference_ID = the video
@@ -91,15 +119,30 @@ sidx  version 0 (1 when the earliest presentation time needs 64 bits), reference
 Body, per fragment:
 
 ```
-moof  mfhd (sequence_number from 1), one traf:
+moof  mfhd (sequence_number from 1), the video traf:
         tfhd   flags 0x020000 (default-base-is-moof only)
         tfdt   version 1, baseMediaDecodeTime = start + the durations before the fragment
         trun   version 0, flags 0x000701: data_offset, then duration, size and flags per sample
-mdat  32-bit size, the sample bytes in order
+      then one traf per audio track with samples in the fragment, in MovieSpec::audio order:
+        tfhd, tfdt, trun as above (the track's own start and durations)
+        sbgp   one per source sbgp (grouping type, and parameter in version 1), version 0 or 1
+               like the source: the source runs cut to this traf's samples by sample number,
+               adjacent runs of one index merged; none when the source runs end before them
+mdat  32-bit size, the video sample bytes, then each audio track's, in order
 ```
 
-One `traf` with `n` samples gives a `moof` of `88 + 12n` bytes and a `data_offset` of `96 + 12n`. A
-`sidx` is `32 + 12k` bytes for `k` fragments (version 0), `40 + 12k` (version 1).
+One `traf` with `n` samples gives a `moof` of `88 + 12n` bytes and a `data_offset` of `96 + 12n`. An
+audio `traf` of `m` samples adds `64 + 12m` bytes and its `sbgp` boxes (`20 + 8r` bytes each for `r`
+runs, `24 + 8r` with a parameter); its `data_offset` is the video one plus the bytes of the
+sample data before it. A `sidx` is `32 + 12k` bytes for `k` fragments (version 0), `40 + 12k`
+(version 1). It indexes the video track; each reference covers the whole `moof` + `mdat`, audio
+included.
+
+`group_description_index` values 1 to 0xFFFF in a `traf` `sbgp` point at the `sgpd` of the
+track's `stbl` (14496-12 8.9.4; from 0x10000 on, the upper 16 bits mark an index into the
+fragment's own `sgpd`), so the source indices are written unchanged and the `sgpd` boxes stay in
+`moov`. This is how ffmpeg's AAC `roll` group (roll distance -1, every sample in group 1)
+is carried.
 
 The `av01` sample entry (AV1-ISOBMFF 2.2.4): `data_reference_index` 1, `entry_width` and
 `entry_height`, resolution 72 dpi (`0x00480000`), `frame_count` 1, compressorname `"\012AOM Coding"`,
@@ -118,13 +161,106 @@ the samples only.
 
 `iso5` signals `default-base-is-moof`, which brands before `iso5` cannot, so none of them is listed;
 `iso6` is the structural brand AV1-ISOBMFF 2.1 recommends; `av01` is required by AV1-ISOBMFF 2.1.
+The list follows the boxes written: `iso5` holds only while no `traf` has an `sbgp` or `sgpd`
+(ISO/IEC 14496-12 Annex E). Once an audio `traf` has an `sbgp` (a copied `roll` group), the
+major brand is `iso6` and `iso5` is dropped, as ffmpeg's mov muxer does. Every `trun` is version 0
+and the writer never writes a `traf` `sgpd`.
 
 ### Durations
 
 - `mdhd`: the sum of the sample durations.
 - `tkhd`: the sum of the `segment_duration`s of the edit list; without edits, the `mdhd` duration
-  converted to the `mvhd` timescale, rounded up.
-- `mvhd` and `mehd`: the largest `tkhd` duration.
+  converted to the `mvhd` timescale, rounded up. An audio track (its offset edit has
+  `segment_duration` 0): the media from the edit's `media_time`, or without an edit from the
+  first decode time, to the end, converted the same way.
+- `mvhd` and `mehd`: the largest `tkhd` duration, audio tracks included.
+
+### Edit list of a shifted copy
+
+`copy_edits` gives the video edit list of a copy whose `i`-th decode time in decode order is
+`q[i] - delta + S + E'`, with `q` the kept presentation times in ascending order, where `delta` is the copy's reorder delay, `p0` its first presentation time, `p_end` the end of
+the source presentation, `S = max(0, delta - p0)` the shift that keeps the first decode time (the
+first `tfdt`, unsigned) at 0 or above and `E'` the source empty edit in the media timescale. All
+times are in the media timescale `ts`. Without a source empty edit the rule keeps every frame at
+its source presentation time on the movie timeline (14496-12 8.6.6); with one, within half a
+tick of `ts`. The copy never has an empty edit (`media_time` -1),
+which some players ignore in a progressive file:
+
+- a source edit list `[edit]` or `[empty, edit]`: an empty edit of `E` ticks of `mvhd_ts`
+  becomes the start shift `E' = (2 * E * ts + mvhd_ts) / (2 * mvhd_ts)`, `E * ts / mvhd_ts`
+  rounded half up (0 without an empty edit; the error is at most half a tick of `ts`); the
+  other edit gets `media_time + S` and `segment_duration + E` (0 stays 0), so the copy presents
+  from 0 to `E + segment_duration` as the source does. `E' > 0` with a source `media_time` above
+  0 (a trimmed head, or AAC priming) is `Unsupported("timing: empty edit with media_time")`: the
+  shift would present the media that the source hides before `media_time`;
+- no source edit list: no edit when `S = 0`; otherwise one edit with `media_time = S` and
+  `segment_duration = ceil(p_end * mvhd_ts / ts)`, so the presentation runs from 0 to `p_end`
+  (a `segment_duration` of `p_end - p0` would end it early when `p0 > 0`).
+
+`EditCopy::shift` is `S + E'`. The writer takes decode times from the caller (the first one is
+`TrackHeader::start`, then the sample durations), so the caller adds the shift: decode times
+`q[i] - delta + shift` with `q` the kept presentation times in ascending order, composition times
+`pts + shift`.
+
+Vector: `ts` = `mvhd_ts` = 600, no source edit list, kept presentation times 10 to 50, `p_end` 60,
+decode order 10, 50, 30, 20, 40: `delta` = 20, `S` = 10, one edit of `media_time` 10 and
+`segment_duration` 60 (100 at `mvhd_ts` 1000). With a source empty edit `E` = 26 before the
+rate-1 edit, `mvhd_ts` 1000, `ts` 600: `E' = (2*26*600 + 1000) / 2000 = 16` (15.6 rounded), shift
+26, decode times 16, 26, 36, 46, 56, composition times in decode order 36, 76, 56, 46, 66, and
+only the rate-1 edit with `media_time_src + 10` and `segment_duration_src + 26`. `E` = 25 gives exactly 15; `mvhd_ts` 1000, `ts`
+100, `E` = 5 gives 1 (half up). Any other source shape, an edit whose `media_rate` is not 1, a
+`media_time` below -1 is `Unsupported("edit list")`; a timescale of 0, `p_end <= 0` without a
+source edit list or a result past `i64`/`u64` is `Unsupported("timing")`.
+An `av01` copy has `delta` 0, so `S = 0` whenever `p0 >= 0`, and the edit list is the source's
+when the source has no empty edit (otherwise only its rate-1 edit, with shift `E'`).
+
+Audio tracks do not go through `copy_edits`: their edit is the offset edit below.
+
+### Audio tracks
+
+`CopiedTrack::read(movie, track, r, limits, cancel)` reads, from the file the track was parsed
+from, an owned copy of everything the writer needs: the `tkhd` and `mdhd` payloads, the whole
+`hdlr` and sample entry, the whole `sgpd` boxes of `stbl`, the runs of its `sbgp` boxes, the edit
+and the decode time of the first sample.
+
+The edit: an audio track carries at most one offset edit (`segment_duration` 0, rate 1,
+`media_time` = the source's, the priming) and never an empty edit (`media_time` -1), which some
+players ignore in a progressive file. A source `[empty(d), edit]` whose lead (below) is above 0
+and whose `media_time` is above 0 is `Unsupported("timing: empty edit with media_time")`:
+priming cannot be cut. Otherwise it gives the offset edit and
+moves every decode time later by `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)`, `d * ts / mvhd_ts`
+rounded half up as for video (the first `tfdt` included). A `segment_duration` of 0 runs to the end of the media, so the
+end of the source edit (an end trim) is not kept. The `tkhd` duration is the media from
+`media_time` to the end, in the `mvhd` timescale, rounded up. It accepts only what has been
+checked to play:
+
+| Source | Error |
+|---|---|
+| handler other than `soun` | `Unsupported("handler")` |
+| other than one `stsd` entry | `Unsupported("sample entries")` |
+| an entry other than `mp4a` | `Unsupported("sample entry")` |
+| an `mp4a` whose 16-bit version at the start of the `AudioSampleEntry` is not 0 (QuickTime sound description version 1 or 2, or the 14496-12 12.2.3.2 `AudioSampleEntryV1`) | `Unsupported("mp4a version")` |
+| an `mp4a` with a `wave` child | `Unsupported("wave")` |
+| `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` in the track or its fragments | `Unsupported("<type>")` |
+| `sgpd` or `sbgp` in a `traf` of the source | `Unsupported("fragment sample groups")` |
+| an `sbgp` `group_description_index` above 0xFFFF (legal in `stbl`, read as fragment-local in a `traf`) | `Unsupported("group index")` |
+| an edit list other than none, `[edit]` or `[empty, edit]` at rate 1 with a last `media_time` of 0 or more | `Unsupported("edit list")` |
+| an `mvhd` timescale of 0 (with or without an edit list); a lead past `u64`; a first decode time below 0 | `Unsupported("timing")` |
+| an empty edit with a lead above 0 before an edit with `media_time` above 0 | `Unsupported("timing: empty edit with media_time")` |
+| an `sbgp` that is not one whole box of version 0 or 1, whose runs do not fit, or that covers more samples than the track has | `Malformed("sbgp")` |
+
+QuickTime `mp4a` entries of version 1 or 2, and those with a `wave` child, stay `Unsupported`
+until a player check (an AVFoundation playback of the copy with correct A/V sync) shows that such
+an entry copied byte for byte into an `iso5` file plays; ffprobe reading it is not enough. The
+other rejected boxes would be dropped silently by the copy; they are rejected instead until the
+copy carries them.
+
+The writer copies the entry, `hdlr` and `sgpd` byte for byte, rebuilds `smhd` and `dinf`, writes
+`tkhd`, `mdhd` with new durations and the offset edit. An audio sample takes any flags
+(`WriteSample::copy` gives the source's fragment flags; for a sample of `moov`, 0 when it is sync
+and `sample_is_non_sync_sample` when it is not) and must have a `cto` of 0
+(`Unsupported("composition offset")`). An audio track id equal to the video's or to another
+audio track's is `Malformed("track id")` in `new`.
 
 ### Earliest presentation time
 
@@ -175,8 +311,6 @@ count. The cancel flag is checked in `new`, `push`, `cut` and `finish`. See docs
 
 ## Not written yet
 
-- **Other tracks**: an AAC audio track copied from the source (its sample entry, `sgpd` and
-  `sbgp`, edit list) and the edit-list rule for a copy whose decode times are shifted.
 - **Raw metadata**: `udta`, `meta` and `uuid` boxes of the source at the file, `moov` and `trak`
   levels.
 - **`tref`, `tapt`, sample groups of `av01`, `sdtp`**: not part of the copy.
@@ -189,7 +323,20 @@ count. The cancel flag is checked in `new`, `push`, `cut` and `finish`. See docs
 switches near `u32::MAX`; every error without a panic and the spent writer; `max_fragments`,
 `max_alloc` at its exact bound, cancel; a property test of random streams. The unit tests in
 `src/movie_write.rs` pin the fragment size at 2^31, the earliest presentation time, the `tkhd`
-duration, the `btrt` window boundary and the flag rules. `tests/alloc.rs` checks that 1000
+duration, the `btrt` window boundary and the flag rules. The audio tests: `copy_edits` on the
+vector above (60 at `mvhd_ts` 600, 100 at 1000), with an empty edit added (`E` = 26, 25 and the
+half-up 5 at `ts` 100: shift, decode and composition times, no empty edit), with a source
+`media_time` of 5 and `S = 0`, and every `Unsupported` shape; a synthetic AAC source (an empty
+edit and a rate-1 edit, an ffmpeg-style `roll` group of runs 2 x 1, 1 x 0, 3 x 1) copied across
+three fragments and read back (entry, `hdlr` and `sgpd` bytes, the offset edit and the lead of
+the empty edit, decode times, durations with the last one, flags, the `sbgp` of each `traf`, the
+`iso6` brands, the exact bytes of an audio `traf`), and the `iso5` brands without groups; every
+`CopiedTrack::read` error, `mp4a` versions 1 and 2, `wave`, `traf`-level `sgpd`, `saiz` and
+`sdtp`, a group index above 0xFFFF and the edit lists it refuses included; the writer's audio
+errors. The unit tests also pin the audio edit rule, a lead that is not a whole number of track
+ticks rounded half up included. `tests/alloc.rs` checks that 1000
 fragments cost no more heap than 10 beyond their `sidx` entries. The CI oracle rewraps the `av01`
-tracks of the corpus and compares them with ffprobe and ffmpeg (docs/parity.md, "Fragmented MP4
-writer").
+tracks of the corpus, with their `soun` tracks when all of them can be copied, and compares them
+with ffprobe and ffmpeg, audio packets included (docs/parity.md, "Fragmented MP4 writer"). The
+corpus has no `av01` MP4 with audio, so the oracle also muxes each `av01` MP4 with a corpus AAC
+track by stream copy and rewraps that.
