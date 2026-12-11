@@ -110,14 +110,15 @@ rawcheck() {
   diff $W/raw/a.tags $W/raw/b.tags
 }
 
-# tcsrc: the time code source of gates 8g and 8h: a 2 s av01 and AAC file made by ffmpeg (testsrc2,
-# sine), then stream-copied into an MP4 with a time code (ffmpeg writes a `tmcd` track and the video
-# `tref`). Not a corpus file: ffprobe gave no timecode tag for the one made from the first mix. It is
+# tcsrc: the time code source of gates 8g and 8h: a 2 s av01 file made by ffmpeg (testsrc2), then
+# stream-copied into an MP4 with a time code (ffmpeg writes a `tmcd` track and the video `tref`). Not
+# a corpus file: ffprobe gave no timecode tag for the one made from the first mix. No audio: gate 8e
+# needs a source without AAC priming (ffmpeg moves the times of a fragmented file that has it). It is
 # listed under the name tc__timecode.mp4 (the rewrap's name). Prints "name<TAB>path".
 tcsrc() {
   mkdir -p $W/tc
-  ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x180:r=25:d=2 -f lavfi -i sine=r=48000:d=2 \
-    -c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p -c:a aac $W/tc/src.mp4 2>> $W/tc/log || return 0
+  ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x180:r=25:d=2 \
+    -c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p $W/tc/src.mp4 2>> $W/tc/log || return 0
   ffmpeg -nostdin -v error -y -i $W/tc/src.mp4 -map 0 -c copy -timecode 01:00:00:00 -f mp4 $W/tc/tc.mp4 \
     2>> $W/tc/log && printf 'tc__timecode.mp4\t%s\n' $W/tc/tc.mp4
 }
