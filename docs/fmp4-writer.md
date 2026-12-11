@@ -264,8 +264,10 @@ them every box that `Track::other_boxes` lists for the track must be one of thes
 `smhd` for audio), `dinf` and `hdlr` (the data handler) in `minf`; `sgpd` and `sbgp` in `stbl`;
 `udta`, `meta`, `uuid` and `tref` in `trak`. Any other box, a listed box in another parent, more
 than one media header, or none in a `meta` or `tmcd` track is `Unsupported("track box")`: the copy
-writes each box in its own place and would otherwise move it or drop it. The media header of a
-`meta` or `tmcd` track is copied as a whole box, byte for byte; an audio track gets a new `smhd`.
+writes each box in its own place and would otherwise move it or drop it. That includes the padding
+boxes `free`, `skip` and `wide` inside a track. The media header of a
+`meta` or `tmcd` track is copied as a whole box, byte for byte; an audio track gets a new `smhd`
+(a source balance other than 0 is lost).
 An `mdhd` timescale of 0 is `Unsupported("timing")` for every kind.
 
 The copied tracks are written in the order of `MovieSpec::audio`, after the video track, in
@@ -491,7 +493,7 @@ header and entry bytes, no `smhd`), the order of the copied tracks in `moov`, `m
 short, rounded up, with an empty edit, `seg` 0, no samples), an `mdhd` timescale of 0, `tref`
 placed before `mdia`, a `tref` id of 0, every `tref` error and a `tref` that names a track the
 caller dropped. The `tapt` tests: unscaled byte for byte, scaled 1920x1080 to 1280x720 and to 960x540 (the vectors above),
-every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The audio track tests: the edit length rule for audio (shorter, rounded up, one tick too long, `seg` 0) and every box of the list in its own parent and in a wrong one. The unit tests also pin the edit rule, a lead that is not a whole number of track
+every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The audio track tests: the edit length rule for audio (shorter, rounded up, one tick too long, `seg` 0), every box of the list in its own parent, `udta`, `smhd` and `sgpd` in a wrong one, two media headers, one of another kind and a box not in the list. The unit tests also pin the edit rule, a lead that is not a whole number of track
 ticks rounded half up included. `tests/alloc.rs` checks that 1000
 fragments cost no more heap than 10 beyond their `sidx` entries. The CI oracle rewraps the `av01`
 tracks of the corpus, with their `soun` tracks when all of them can be copied, and compares them

@@ -114,9 +114,9 @@ and `finish`.
 
 `CopiedTrack::read` takes `&Limits` and the cancel flag: it charges its copies of the audio
 track's headers, entry, `sgpd` boxes and `sbgp` runs (8 bytes each) to `max_alloc`, and
-reads the first sample with the walk of `Track::samples`. That walk has its own `max_alloc`
+walks every sample once with `Track::samples`. That walk has its own `max_alloc`
 budget, not charged with the copies, so the call's peak can reach the copies plus one walk's
-`max_alloc`. The cancel flag is checked per `sgpd`/`sbgp` box and every 4096 `sbgp` runs. The
+`max_alloc`. The cancel flag is checked per `sgpd`/`sbgp` box, every 4096 `sbgp` runs and in the walk. The
 result is the caller's; the writer reads it and does not charge it again.
 
 `RawHead::read` takes `&Limits` and the cancel flag: it charges every byte it copies, and the
