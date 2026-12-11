@@ -79,9 +79,9 @@ rawsrc() {
   mkdir -p $W/raw
   while IFS=$tab read -r n f; do
     ffmpeg -nostdin -v error -y -i "$f" -map 0:v:0 -c copy -metadata title='fmp4w raw source' \
-      -metadata comment=synthetic $W/raw/a.mp4 2> /dev/null &&
-      rawbox insert $W/raw/a.mp4 $W/raw/synthetic.mp4 2> /dev/null &&
-      fmp4w $W/raw/synthetic.mp4 $W/raw/probe.mp4 > /dev/null 2>&1 &&
+      -metadata comment=synthetic $W/raw/a.mp4 2>> $W/raw/log &&
+      rawbox insert $W/raw/a.mp4 $W/raw/synthetic.mp4 2>> $W/raw/log &&
+      fmp4w $W/raw/synthetic.mp4 $W/raw/probe.mp4 >> $W/raw/log 2>&1 &&
       { printf 'raw__synthetic.mp4\t%s\n' "$W/raw/synthetic.mp4"; return 0; }
   done < $W/av1
 }
@@ -185,7 +185,7 @@ full() {
   if [ -s $W/rawsrc ] && [ -f $W/out/raw__synthetic.mp4 ]; then
     rawcheck $W/raw/synthetic.mp4 $W/out/raw__synthetic.mp4 > $W/d-raw 2>&1
   else
-    echo "no synthetic raw-box source was built and rewrapped" > $W/d-raw
+    { echo "no synthetic raw-box source was built and rewrapped"; head -n 20 $W/raw/log 2> /dev/null; } > $W/d-raw
   fi
 
   [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
