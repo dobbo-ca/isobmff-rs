@@ -8,6 +8,7 @@ use std::io::{Read, Seek, Write};
 use std::sync::atomic::AtomicBool;
 
 use crate::budget::Budget;
+use crate::mp4a;
 use crate::write::{Out, check_av1c, colr_nclx, too_big};
 use crate::{
     ApertureDim, Clap, Edit, Error, Extent, Limit, Limits, Movie, Nclx, RawBoxes, Sample, Track,
@@ -219,7 +220,8 @@ struct Group {
 /// `meta` or `tmcd` track its media header (`gmhd`, `nmhd` or `sthd`, whole), the `sgpd` boxes
 /// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edit and the decode time of its
 /// first sample. The writer writes the headers with new durations, the entry, `hdlr`, media
-/// header and `sgpd` byte for byte, the edit, and one `sbgp` per grouping type in each `traf`,
+/// header and `sgpd` byte for byte (a QuickTime `mp4a` entry of version 1 or 2 as version 0), the
+/// edit, and one `sbgp` per grouping type in each `traf`,
 /// cut from the source runs by sample number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopiedTrack {
@@ -259,6 +261,9 @@ impl CopiedTrack {
     /// `tref`; the padding boxes `free`, `skip` and `wide` are dropped anywhere. `gmhd` is not
     /// an ISO/IEC 14496-12 media header; it is copied as QuickTime writes it.
     ///
+    /// An `mp4a` entry of QuickTime sound description version 1 or 2 becomes the version 0 entry
+    /// with the same `esds` ([`CopiedTrack::entry`]).
+    ///
     /// # Errors
     ///
     /// [`Error::Unsupported`]: `"handler"` for a handler other than `soun`, `meta` or `tmcd`;
@@ -267,9 +272,12 @@ impl CopiedTrack {
     /// `"sample entry"` for an audio entry other than `mp4a`, `"track entry"` for a `meta` entry
     /// other than `mebx` or a `tmcd` entry other than `tmcd`; `"track box"` for a track with a
     /// box outside the list above, in another parent, or with another number of media headers;
-    /// `"mp4a version"` for an entry whose version field at the start of the `AudioSampleEntry`
-    /// is not 0 (QuickTime sound description version 1 or 2, or the ISO/IEC 14496-12 12.2.3.2
-    /// `AudioSampleEntryV1`); `"wave"` for an entry with a `wave` child; `"sdtp"`, `"padb"`,
+    /// `"wave"` for a version 0 entry with a `wave` child, `"mp4a size"` for a short one, and for an
+    /// entry of another version that the copy cannot write as version 0 `"mp4a version"`,
+    /// `"mp4a size"`, `"mp4a reserved"`,
+    /// `"mp4a revision"`, `"mp4a vendor"`, `"mp4a sample size"`, `"mp4a compression id"`,
+    /// `"mp4a packet size"`, `"mp4a v2 fields"`, `"mp4a esds count"`, `"mp4a children"`,
+    /// `"mp4a flags"`, `"mp4a channel count"` or `"mp4a rate"`; `"sdtp"`, `"padb"`,
     /// `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"` or `"saio"` for that box in the track or
     /// its `traf` boxes; `"fragment sample groups"` for an `sgpd` or `sbgp` in a `traf`;
     /// `"group index"` for an `sbgp` `group_description_index` above 0xFFFF; `"edit list"` for
@@ -279,7 +287,8 @@ impl CopiedTrack {
     /// `u64`, a `segment_duration` that does not fit, a decode end past `u64` or a decode time
     /// below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
-    /// `"mp4a"` for an entry that is not one whole box, `"sbgp"` for an `sbgp` that is not one
+    /// `"mp4a"` for an entry that is not one whole box, `"smhd"` for an `smhd` too short for its
+    /// balance, `"sbgp"` for an `sbgp` that is not one
     /// whole box of version 0 or 1 whose runs fit or that covers more samples than the track
     /// has. Those of [`Track::samples`] for the samples read; [`Error::Truncated`],
     /// [`Error::Io`] from the reader; [`Error::LimitExceeded`] `Alloc`; [`Error::OutOfMemory`];
@@ -353,9 +362,10 @@ impl CopiedTrack {
         if !audio && header.is_none() {
             return Err(BOX);
         }
-        let entry = read_extent(&mut r, &budget, entry.range)?;
+        let mut entry = read_extent(&mut r, &budget, entry.range)?;
         if audio {
-            check_mp4a(&entry)?;
+            check_box(b"mp4a", &entry, "mp4a")?;
+            entry = mp4a::written(&budget, entry)?;
         }
         let mut balance = [0; 2];
         let mhd = match header {
@@ -421,6 +431,12 @@ impl CopiedTrack {
             edit,
             start,
         })
+    }
+
+    /// The sample entry the copy carries, one whole box: the source bytes, or the version 0 entry
+    /// written for a QuickTime `mp4a` of version 1 or 2.
+    pub fn entry(&self) -> &[u8] {
+        &self.entry
     }
 }
 
@@ -496,31 +512,6 @@ fn smhd_balance(b: &[u8]) -> Result<[u8; 2], Error> {
         Some(&[hi, lo, _, _]) => Ok([hi, lo]),
         _ => Err(Error::Malformed("smhd")),
     }
-}
-
-/// An `mp4a` entry the copy carries: one whole box, version 0 (the `AudioSampleEntry` version
-/// field of ISO/IEC 14496-12 12.2.3.2, the sound description version in QuickTime), no `wave`
-/// child.
-fn check_mp4a(b: &[u8]) -> Result<(), Error> {
-    check_box(b"mp4a", b, "mp4a")?;
-    // The box header, then 6 reserved bytes and data_reference_index; then the version.
-    if b.get(16..18) != Some(&[0, 0][..]) {
-        return Err(Error::Unsupported("mp4a version"));
-    }
-    // The children follow the 28 bytes of a version 0 entry. Bytes that are not a box end the
-    // scan, as for the children of a visual entry.
-    let mut rest = b.get(36..).unwrap_or_default();
-    while let Some(size) = rest.first_chunk::<4>().map(|s| u32::from_be_bytes(*s)) {
-        let size = usize::try_from(size).unwrap_or(usize::MAX);
-        if size < 8 || size > rest.len() {
-            break;
-        }
-        if rest.get(4..8) == Some(&b"wave"[..]) {
-            return Err(Error::Unsupported("wave"));
-        }
-        rest = rest.get(size..).unwrap_or_default();
-    }
-    Ok(())
 }
 
 /// An `sbgp` box (ISO/IEC 14496-12 8.9.2) of a track of `samples` samples.
@@ -2390,43 +2381,6 @@ mod tests {
         assert_eq!(cut((3, 2), 5), (vec![(1, 0)], (4, 0)));
         assert_eq!(cut((4, 0), 5), (vec![], (4, 0)));
         assert_eq!(cut((0, 0), 0), (vec![], (0, 0)));
-    }
-
-    #[test]
-    fn mp4a_entries() {
-        fn entry(version: u16, children: &[u8]) -> Vec<u8> {
-            let mut b = vec![0, 0, 0, 0];
-            b.extend_from_slice(b"mp4a");
-            b.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
-            b.extend_from_slice(&version.to_be_bytes());
-            b.extend_from_slice(&[0; 18]);
-            b.extend_from_slice(children);
-            let n = u32::try_from(b.len()).unwrap();
-            b[..4].copy_from_slice(&n.to_be_bytes());
-            b
-        }
-        let esds = b"\0\0\0\x0cesds\0\0\0\0";
-        let wave = b"\0\0\0\x08wave";
-        assert_eq!(check_mp4a(&entry(0, &esds[..])), Ok(()));
-        assert_eq!(
-            check_mp4a(&entry(0, &[&esds[..], &[0u8; 3]].concat())),
-            Ok(())
-        );
-        assert_eq!(
-            check_mp4a(&entry(1, &[])),
-            Err(Error::Unsupported("mp4a version"))
-        );
-        assert_eq!(
-            check_mp4a(&entry(2, &[])),
-            Err(Error::Unsupported("mp4a version"))
-        );
-        assert_eq!(
-            check_mp4a(&entry(0, &[&esds[..], wave].concat())),
-            Err(Error::Unsupported("wave"))
-        );
-        let mut short = entry(0, &[]);
-        short[3] = 99;
-        assert_eq!(check_mp4a(&short), Err(Error::Malformed("mp4a")));
     }
 
     #[test]

@@ -145,7 +145,8 @@
 //! `mdhd`, `hdlr`) are the source's ([`Movie::mvhd`], [`Track::mdhd`], ...), with the durations
 //! written anew. The memory is one fragment plus 8 bytes per fragment, charged to `max_alloc`.
 //! [`CopiedTrack::read`] takes an `mp4a` track of the source for the writer to copy next to the
-//! video (entry, `hdlr`, `sgpd` byte for byte, `sbgp` cut per fragment, at most an offset edit);
+//! video (entry, `hdlr`, `sgpd` byte for byte, a QuickTime `mp4a` entry written as version 0,
+//! `sbgp` cut per fragment, at most an offset edit);
 //! [`copy_edits`] gives the video edit list of a copy whose decode times are shifted.
 //! [`RawHead::read`] takes the source `udta`, `meta` and `uuid` boxes for the writer to copy
 //! byte for byte; [`TrackAperture`] carries a QuickTime `tapt`, scaled to the copy. See
@@ -208,6 +209,7 @@ mod metadata;
 mod mini;
 mod movie;
 mod movie_write;
+mod mp4a;
 mod props;
 pub mod transform;
 mod write;

@@ -49,6 +49,7 @@ pub fn video_flags(sync: bool, intra: bool, unreferenced: bool) -> u32;
 pub struct CopiedTrack { /* owned: tkhd, mdhd payloads; hdlr, entry, sgpd boxes; sbgp runs; offset edit; start */ }
 impl CopiedTrack {
     pub fn read<R: Read + Seek>(movie: &Movie, track: &Track, r: R, limits: &Limits, cancel: &AtomicBool) -> Result<Self, Error>;
+    pub fn entry(&self) -> &[u8];  // the `mp4a`, `mebx` or `tmcd` entry the copy carries
 }
 
 pub struct RawHead { /* owned: whole boxes of the file, moov and each trak level */ }
@@ -124,7 +125,7 @@ moov
          tkhd (source payload; duration), edts/elst (the offset edit) when the source has an edit,
          mdia: mdhd (source payload; duration = sum of the sample durations), hdlr (copied),
                minf: smhd (version 0, the source balance), dinf as above,
-                     stbl: stsd (1 entry: the source mp4a entry, copied), stts, stsc, stsz, stco
+                     stbl: stsd (1 entry: CopiedTrack::entry), stts, stsc, stsz, stco
                            (all empty), then the source sgpd boxes of stbl (copied, in order)
          (raw) the trak-level boxes of the source track with this track id
   mvex   mehd (fragment_duration = the mvhd duration, version by value),
@@ -294,7 +295,7 @@ duration is the sum over the written edits of their `segment_duration`; an edit 
 timescale, rounded up; without an edit it is the media from the first decode time to the end, in
 the `mvhd` timescale, rounded up. The movie lasts as long as the longest track.
 
-It accepts only what has been checked to play:
+It accepts only what has been checked to play, and QuickTime `mp4a` entries (below):
 
 | Source | Error |
 |---|---|
@@ -305,8 +306,8 @@ It accepts only what has been checked to play:
 | a `meta` or `tmcd` track with other than one `stsd` entry | `Unsupported("track entries")` |
 | a `meta` entry other than `mebx`, a `tmcd` entry other than `tmcd` | `Unsupported("track entry")` |
 | a track with a box outside the list above or in another parent, with several media headers, or, for `meta` and `tmcd`, with none | `Unsupported("track box")` |
-| an `mp4a` whose 16-bit version at the start of the `AudioSampleEntry` is not 0 (QuickTime sound description version 1 or 2, or the 14496-12 12.2.3.2 `AudioSampleEntryV1`) | `Unsupported("mp4a version")` |
-| an `mp4a` with a `wave` child | `Unsupported("wave")` |
+| an `mp4a` of QuickTime version 1 or 2 that cannot be written as version 0 (below), and any other version (the 14496-12 12.2.3.2 `AudioSampleEntryV1` included) | `Unsupported("mp4a ...")` |
+| a version 0 `mp4a` with a `wave` child, one shorter than its 36 fixed bytes | `Unsupported("wave")`, `Unsupported("mp4a size")` |
 | `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` in the track or its fragments | `Unsupported("<type>")` |
 | `sgpd` or `sbgp` in a `traf` of the source | `Unsupported("fragment sample groups")` |
 | an `sbgp` `group_description_index` above 0xFFFF (legal in `stbl`, read as fragment-local in a `traf`) | `Unsupported("group index")` |
@@ -315,14 +316,46 @@ It accepts only what has been checked to play:
 | an empty edit with a lead above 0 before an edit with `media_time` above 0 | `Unsupported("timing: empty edit with media_time")` |
 | an `sbgp` that is not one whole box of version 0 or 1, whose runs do not fit, or that covers more samples than the track has | `Malformed("sbgp")` |
 
-QuickTime `mp4a` entries of version 1 or 2, and those with a `wave` child, stay `Unsupported`
-until a player check (an AVFoundation playback of the copy with correct A/V sync) shows that such
-an entry copied byte for byte into an `iso5` file plays; ffprobe reading it is not enough. The
-other rejected boxes would be dropped silently by the copy; they are rejected instead until the
-copy carries them.
+Boxes that the copy would drop with no error are rejected instead until the copy carries them.
 
-The writer copies the entry, `hdlr`, `sgpd` and, for `meta` and `tmcd`, the media header byte for
-byte, rebuilds `smhd` (audio, with its balance) and `dinf`, writes `tkhd`, `mdhd` with new durations and the edit.
+### QuickTime `mp4a` entries
+
+QuickTime stores AAC in a sound description of version 1 (16 more fixed bytes) or 2 (36 more), with
+the `esds` inside a `wave` child. `CopiedTrack::read` writes such an entry as the version 0
+`AudioSampleEntry` with a direct `esds` (`src/mp4a.rs`); `CopiedTrack::entry` gives the written
+entry. No sample byte changes. Whether a player plays the result is for the caller to check.
+
+The checks, in this order; the first that fails is the error:
+
+| Check | Error |
+|---|---|
+| version (u16 at 16) 1 or 2 | `mp4a version` |
+| at least the fixed part, 52 bytes (version 1) or 72 (version 2) | `mp4a size` |
+| reserved (8-13) 0 | `mp4a reserved` |
+| revision (18) 0 | `mp4a revision` |
+| vendor (20) 0 | `mp4a vendor` |
+| sample size (26) 16 | `mp4a sample size` |
+| compression ID (28) -2 | `mp4a compression id` |
+| packet size (30) 0 | `mp4a packet size` |
+| version 2: channel count (24) 3, sample rate (32) 0x00010000, `sizeOfStructOnly` (36) 72, `always7F000000` (52) 0x7F000000, `constBitsPerChannel` (56) and `constBytesPerAudioPacket` (64) 0 | `mp4a v2 fields` |
+| the children are whole boxes that fill the entry, none of type 0; at most one `wave`, which holds only `esds`, at most one `frma` (payload `mp4a`) and one `mp4a` (payload 0) and, last, an empty box of type 0 | `mp4a children` |
+| exactly one `esds`, direct or in `wave` | `mp4a esds count` |
+| no `wave` without an `esds` next to a direct `esds` | `mp4a children` |
+| version 2: `formatSpecificFlags` (60) 0 or the first `audioObjectType` of the `esds` | `mp4a flags` |
+| version 1: channel count (24) above 0; version 2: `numAudioChannels` (48) 1 to 65535 | `mp4a channel count` |
+| version 1: sample rate (32) a whole number above 0; version 2: `audioSampleRate` (f64 at 40) a whole number from 1 to 65535 | `mp4a rate` |
+
+Written: `data_reference_index`, channel count and rate of the source, sample size 16, every other
+fixed field 0, then the source children in order, byte for byte, with `wave` replaced by its
+`esds`. Lost: the version, the compression ID, the packet and frame sizes of version 1 and
+`constLPCMFramesPerAudioPacket` of version 2 (any value), the flags, and the `frma`, `mp4a` and
+terminator of `wave`.
+
+### Copied and rebuilt
+
+The writer copies the entry (a QuickTime `mp4a` written as above), `hdlr`, `sgpd` and, for `meta` and
+`tmcd`, the media header byte for byte, rebuilds `smhd` (audio, with its balance) and `dinf`, writes
+`tkhd`, `mdhd` with new durations and the edit.
 A `meta` or `tmcd` track has no `smhd`; the `hdlr` and `dinf` of its `minf` are not copied
 (`dinf` is rebuilt). A copied sample takes any flags
 (`WriteSample::copy` gives the source's fragment flags; for a sample of `moov`, 0 when it is sync
@@ -481,7 +514,7 @@ edit and a rate-1 edit, an ffmpeg-style `roll` group of runs 2 x 1, 1 x 0, 3 x 1
 three fragments and read back (entry, `hdlr` and `sgpd` bytes, the offset edit and the lead of
 the empty edit, decode times, durations with the last one, flags, the `sbgp` of each `traf`, the
 `iso6` brands, the exact bytes of an audio `traf`), and the `iso5` brands without groups; every
-`CopiedTrack::read` error, `mp4a` versions 1 and 2, `wave`, `traf`-level `sgpd`, `saiz` and
+`CopiedTrack::read` error, `wave`, `traf`-level `sgpd`, `saiz` and
 `sdtp`, a group index above 0xFFFF and the edit lists it refuses included; the writer's audio
 errors. The raw-box tests: a source with a top-level `uuid` and `udta`, `moov`-level `udta`
 (with a `meta` inside), `meta` and `uuid`, and `udta`/`uuid` in the video and audio `trak`,

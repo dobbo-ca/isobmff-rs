@@ -1364,14 +1364,15 @@ fn copied_track_unsupported() {
         &src(stsd_of(&[audio_entry(b"Opus", 0, &[])]), &[]),
         "sample entry",
     );
-    // QuickTime sound description versions 1 and 2 (16 and 36 more bytes) and a `wave` child.
+    // QuickTime sound descriptions without the compression ID of AAC (versions 1 and 2), and a
+    // `wave` child in a version 0 entry.
     unsupported(
         &src(stsd_of(&[audio_entry(b"mp4a", 1, &[0; 16])]), &[]),
-        "mp4a version",
+        "mp4a compression id",
     );
     unsupported(
         &src(stsd_of(&[audio_entry(b"mp4a", 2, &[0; 36])]), &[]),
-        "mp4a version",
+        "mp4a compression id",
     );
     let wave = bx(b"wave", &cat(&[&bx(b"frma", b"mp4a"), &esds()]));
     unsupported(
@@ -2011,6 +2012,19 @@ fn audio_track_boxes() {
     assert_eq!(copy(padded), Ok(()));
     let elng = fbx(b"elng", 0, 0, b"en\0");
     assert_eq!(copy([none(), none(), vec![elng], none()]), refused);
+}
+
+#[test]
+fn quicktime_entry_rewritten() {
+    let wave = bx(b"wave", &cat(&[&bx(b"frma", b"mp4a"), &esds()]));
+    let mut v1 = audio_entry(b"mp4a", 1, &cat(&[&[0; 16], &wave]));
+    v1[28..30].copy_from_slice(&[0xFF, 0xFE]);
+    let runs = [(2, 1024)];
+    let source = timed_track(b"soun", v1, Vec::new(), [600, 48000], &runs, &[]);
+    let track = copy_track(&source, 0).unwrap();
+    assert_eq!(track.entry(), mp4a());
+    let (f, m) = timed_copy(&source);
+    assert_eq!(bytes(&f, m.tracks[1].entries[0].range), mp4a());
 }
 
 #[test]
