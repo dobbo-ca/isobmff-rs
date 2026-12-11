@@ -8,8 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::*;
 use isobmff::{
-    Av1Track, Btrt, ChildCounts, Clap, Colr, Edit, Error, Limit, Limits, Movie, MovieSpec,
-    MovieWriter, Nclx, Sample, TrackHeader, WriteSample, parse_movie, read_movie, video_flags,
+    Av1Track, Btrt, ChildCounts, Clap, Colr, CopiedTrack, Edit, EditCopy, Error, Extent, Limit,
+    Limits, Movie, MovieSpec, MovieWriter, Nclx, Sample, TrackHeader, WriteSample, copy_edits,
+    parse_movie, read_movie, video_flags,
 };
 
 const KEY: u32 = 0x0240_0000;
@@ -75,6 +76,7 @@ fn spec<'a>(s: &'a Src, edits: &'a [Edit], start: u64) -> MovieSpec<'a> {
             amve: None,
             clap: None,
         },
+        audio: &[],
     }
 }
 
@@ -961,4 +963,590 @@ fn random_streams_read_back() {
             ept += u64::from(r.1);
         }
     }
+}
+
+// ---- edit list of a shifted copy (ISO/IEC 14496-12 8.6.6) ----
+
+fn empty_edit(segment_duration: u64) -> Edit {
+    edit(segment_duration, -1)
+}
+
+#[test]
+fn copy_edits_vectors() {
+    // ts = 600, no source edit list, kept pts 10..=50, p_end 60, decode order 10, 50, 30, 20,
+    // 40: delta = 20, S = 10, one edit from 0 to p_end.
+    let c = copy_edits(&[], 20, 10, 60, 600, 600).unwrap();
+    assert_eq!(
+        c,
+        EditCopy {
+            shift: 10,
+            edits: vec![edit(60, 10)]
+        }
+    );
+    // The same at mvhd 1000: ceil(60 * 1000 / 600) = 100.
+    let c = copy_edits(&[], 20, 10, 60, 600, 1000).unwrap();
+    assert_eq!(c.edits, [edit(100, 10)]);
+    // Rounded up: p_end 61 at 600 is 101.67 at 1000.
+    assert_eq!(
+        copy_edits(&[], 20, 10, 61, 600, 1000).unwrap().edits,
+        [edit(102, 10)]
+    );
+    // The vector with an empty edit E = 26 at mvhd 1000, ts 600: no empty edit in the copy, a
+    // start shift E' = (2 * 26 * 600 + 1000) / 2000 = 16 (15.6 rounded) on top of S = 10; the
+    // edit gets media_time + S and runs E longer, to the source's end.
+    let c = copy_edits(&[empty_edit(26), edit(50, 0)], 20, 10, 60, 600, 1000).unwrap();
+    assert_eq!(c.shift, 26);
+    assert_eq!(c.edits, [edit(76, 10)]);
+    // dts = q - delta + shift in decode order, cts = pts + shift.
+    let (q, r) = ([10u64, 20, 30, 40, 50], [10u64, 50, 30, 20, 40]);
+    let dts: Vec<u64> = q.iter().map(|p| p - 20 + c.shift).collect();
+    let cts: Vec<u64> = r.iter().map(|p| p + c.shift).collect();
+    assert_eq!(dts, [16, 26, 36, 46, 56]);
+    assert_eq!(cts, [36, 76, 56, 46, 66]);
+    // E = 25 is exactly 15; E = 5 at mvhd 1000, ts 100 is 0.5, rounded half up to 1.
+    let shift = |e, ts, mvhd_ts| {
+        copy_edits(&[empty_edit(e), edit(50, 0)], 0, 0, 60, ts, mvhd_ts)
+            .unwrap()
+            .shift
+    };
+    assert_eq!(shift(25, 600, 1000), 15);
+    assert_eq!(shift(5, 100, 1000), 1);
+    // Source media_time 5 and S = 0: the copy's edit list is the source's.
+    let c = copy_edits(&[edit(50, 5)], 0, 10, 60, 600, 600).unwrap();
+    assert_eq!(c.shift, 0);
+    assert_eq!(c.edits, [edit(50, 5)]);
+    // An empty edit of 7 at mvhd 1000 is 4.2 at 600: shift 4, no empty edit, edit 7 longer.
+    let c = copy_edits(&[empty_edit(7), edit(50, 0)], 0, 10, 60, 600, 1000).unwrap();
+    assert_eq!(c.shift, 4);
+    assert_eq!(c.edits, [edit(57, 0)]);
+    // A segment_duration of 0 (to the end of the media) stays 0.
+    let c = copy_edits(&[empty_edit(7), edit(0, 0)], 0, 10, 60, 600, 1000).unwrap();
+    assert_eq!(c.edits, [edit(0, 0)]);
+    // The empty-edit vector with media_time 5: E' = 16 > 0 is Unsupported; with E = 0 (no
+    // shift) the edit is copied with media_time 5 + S = 15.
+    assert_eq!(
+        copy_edits(&[empty_edit(26), edit(50, 5)], 20, 10, 60, 600, 1000),
+        Err(Error::Unsupported("timing: empty edit with media_time"))
+    );
+    let c = copy_edits(&[empty_edit(0), edit(50, 5)], 20, 10, 60, 600, 1000).unwrap();
+    assert_eq!((c.shift, c.edits), (10, vec![edit(50, 15)]));
+    // No edit list and S = 0: none; p0 below delta only by a negative delta: none either.
+    assert!(
+        copy_edits(&[], 0, 0, 60, 600, 600)
+            .unwrap()
+            .edits
+            .is_empty()
+    );
+    assert_eq!(copy_edits(&[], -5, 0, 60, 600, 600).unwrap().shift, 0);
+    // An edit list keeps its shape whatever p_end is.
+    assert_eq!(
+        copy_edits(&[edit(50, 0)], 20, 10, -5, 600, 600)
+            .unwrap()
+            .edits,
+        [edit(50, 10)]
+    );
+}
+
+#[test]
+fn copy_edits_unsupported() {
+    let shape = Err(Error::Unsupported("edit list"));
+    let timing = Err(Error::Unsupported("timing"));
+    let rate = |e: Edit, i: i16, f: i16| Edit {
+        rate_integer: i,
+        rate_fraction: f,
+        ..e
+    };
+    for source in [
+        vec![edit(1, 0), edit(1, 0)],
+        vec![edit(1, 0), empty_edit(1)],
+        vec![empty_edit(1)],
+        vec![empty_edit(1), empty_edit(1), edit(1, 0)],
+        vec![empty_edit(1), edit(1, 0), edit(1, 0)],
+        vec![edit(1, -2)],
+        vec![rate(edit(1, 0), 2, 0)],
+        vec![rate(edit(1, 0), 1, 1)],
+        vec![rate(empty_edit(1), 0, 0), edit(1, 0)],
+    ] {
+        assert_eq!(copy_edits(&source, 0, 0, 10, 600, 600), shape, "{source:?}");
+    }
+    // Timescales of 0; nothing presented without an edit list.
+    assert_eq!(copy_edits(&[], 0, 0, 10, 0, 600), timing);
+    assert_eq!(copy_edits(&[], 0, 0, 10, 600, 0), timing);
+    assert_eq!(copy_edits(&[], 0, 0, 0, 600, 600), timing);
+    assert_eq!(copy_edits(&[], 20, 10, -10, 600, 600), timing);
+    // Results that do not fit.
+    assert_eq!(copy_edits(&[], i128::MIN, 1, 10, 600, 600), timing);
+    assert_eq!(
+        copy_edits(&[], i128::from(i64::MAX) + 1, 0, 10, 600, 600),
+        timing
+    );
+    assert_eq!(copy_edits(&[edit(1, i64::MAX)], 1, 0, 10, 600, 600), timing);
+    assert_eq!(copy_edits(&[], 1, 0, i128::from(u64::MAX), 1, 2), timing);
+    // E' past u64, and S + E' past u64.
+    let big = [empty_edit(u64::MAX), edit(1, 0)];
+    assert_eq!(copy_edits(&big, 0, 0, 10, 2, 1), timing);
+    let max = [empty_edit(u64::MAX), edit(1, 0)];
+    assert_eq!(copy_edits(&max, 1, 0, 10, 1, 1), timing);
+}
+
+// ---- AAC track copy ----
+
+/// An audio sample entry of type `kind`: sound description `version`, 2 channels, 16 bits,
+/// 48 kHz, then `children`.
+fn audio_entry(kind: &[u8; 4], version: u16, children: &[u8]) -> Vec<u8> {
+    bx(
+        kind,
+        &cat(&[
+            &[0; 6],
+            &[0, 1],
+            &version.to_be_bytes(),
+            &[0; 6],
+            &[0, 2, 0, 16],
+            &[0; 4],
+            &(48000u32 << 16).to_be_bytes(),
+            children,
+        ]),
+    )
+}
+
+fn esds() -> Vec<u8> {
+    fbx(b"esds", 0, 0, &[3, 4, 0, 1, 0, 0])
+}
+
+fn mp4a() -> Vec<u8> {
+    audio_entry(b"mp4a", 0, &esds())
+}
+
+fn stsd_of(entries: &[Vec<u8>]) -> Vec<u8> {
+    fbx(
+        b"stsd",
+        0,
+        0,
+        &cat(&[&words(&[entries.len() as u32]), &entries.concat()]),
+    )
+}
+
+/// The `roll` group ffmpeg writes for AAC: version 1, one entry, roll_distance -1.
+fn roll_sgpd() -> Vec<u8> {
+    fbx(
+        b"sgpd",
+        1,
+        0,
+        &cat(&[b"roll", &words(&[2, 1]), &(-1i16).to_be_bytes()]),
+    )
+}
+
+/// A version 0 `roll` `sbgp` with these (sample_count, group_description_index) runs.
+fn sbgp_box(runs: &[(u32, u32)]) -> Vec<u8> {
+    let e: Vec<u32> = runs.iter().flat_map(|&(c, i)| [c, i]).collect();
+    fbx(
+        b"sbgp",
+        0,
+        0,
+        &cat(&[b"roll", &words(&[runs.len() as u32]), &words(&e)]),
+    )
+}
+
+const AUDIO_SIZES: [u32; 6] = [3, 4, 5, 6, 7, 8];
+
+/// A file whose one track (id `id`, `handler`, timescale 48000) has `stsd`, six samples (`stts`
+/// 5 x 1024 then 500) in one chunk, then `extra` in `stbl`, and `edts` when given.
+fn audio_source(
+    id: u32,
+    handler: &[u8; 4],
+    stsd: Vec<u8>,
+    extra: &[Vec<u8>],
+    edts: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut t = Trak::video(id, &[]);
+    t.handler = *handler;
+    t.timescale = 48000;
+    t.stbl = vec![
+        stsd,
+        stts(&[(5, 1024), (1, 500)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+    ];
+    t.stbl.extend_from_slice(extra);
+    t.trak_extra.extend(edts);
+    mp4(&moov(&[t.build()], &[]), 64)
+}
+
+/// The AAC source: an empty edit and a rate-1 edit (mvhd 1000), the `roll` group with the runs
+/// 2 x 1, 1 x 0, 3 x 1.
+fn aac() -> Vec<u8> {
+    audio_source(
+        2,
+        b"soun",
+        stsd_of(&[mp4a()]),
+        &[roll_sgpd(), sbgp_box(&[(2, 1), (1, 0), (3, 1)])],
+        Some(edts_v0(&[(100, -1), (120, 0)])),
+    )
+}
+
+fn copy_track(f: &[u8], index: usize) -> Result<CopiedTrack, Error> {
+    let m = parse(f);
+    let c = AtomicBool::new(false);
+    CopiedTrack::read(&m, &m.tracks[index], Cursor::new(f), &Limits::default(), &c)
+}
+
+fn bytes(f: &[u8], e: Extent) -> &[u8] {
+    &f[e.offset as usize..(e.offset + e.length) as usize]
+}
+
+fn push_audio(w: &mut MovieWriter<'_, Vec<u8>>, f: &[u8], samples: &[Sample]) {
+    for s in samples {
+        w.push(2, WriteSample::copy(s), bytes(f, s.range)).unwrap();
+    }
+}
+
+/// The AAC source copied next to three one-sample video fragments, its samples split 1 | 3 | 2
+/// (the last two pushed before the video sample of their fragment).
+fn aac_copy(source: &[u8]) -> (Vec<u8>, usize) {
+    let sm = parse(source);
+    let ss = samples(&sm, source);
+    let audio = [copy_track(source, 0).unwrap()];
+    let s = src(1000, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &audio;
+    let c = AtomicBool::new(false);
+    let mut w = MovieWriter::new(Vec::new(), &sp, &Limits::default(), &c).unwrap();
+    w.push(1, ws(20, KEY), &[1]).unwrap();
+    push_audio(&mut w, source, &ss[..1]);
+    w.cut().unwrap();
+    w.push(1, ws(20, KEY), &[2]).unwrap();
+    push_audio(&mut w, source, &ss[1..4]);
+    w.cut().unwrap();
+    push_audio(&mut w, source, &ss[4..]);
+    w.push(1, ws(20, KEY), &[3]).unwrap();
+    let (head, body) = w.finish().unwrap();
+    (cat(&[&head, &body]), head.len())
+}
+
+#[test]
+fn aac_round_trip() {
+    let source = aac();
+    let sm = parse(&source);
+    let st = &sm.tracks[0];
+    let ss = samples(&sm, &source);
+    // Sample::duration: the stts deltas, the last one included.
+    let durations: Vec<u32> = ss.iter().map(|s| s.duration).collect();
+    assert_eq!(durations, [1024, 1024, 1024, 1024, 1024, 500]);
+
+    let (f, head_len) = aac_copy(&source);
+    // A traf has an sbgp: major brand iso6, no iso5.
+    assert_eq!(&f[..24], b"\0\0\0\x18ftypiso6\0\0\0\0iso6av01");
+    let m = parse(&f);
+    assert_eq!(m.tracks.len(), 2);
+    let a = &m.tracks[1];
+    assert_eq!(
+        (a.id, a.handler.0, a.timescale, a.duration),
+        (2, *b"soun", 48000, 5 * 1024 + 500)
+    );
+    // The empty edit (100 at mvhd 1000) becomes a lead of 4800 ticks at 48 kHz; the rate-1 edit
+    // becomes the offset edit (segment_duration 0, media_time 0). tkhd: from media time 0
+    // to 4800 + 5620, ceil(10420 / 48) = 218, longer than the video (60 ticks at 600 = 100).
+    assert_eq!(st.edits, [edit(100, -1), edit(120, 0)]);
+    assert_eq!(a.edits, [edit(0, 0)]);
+    assert_eq!(m.duration, 218);
+    assert_eq!(&f[find(&f, b"mehd") + 12..][..4], &218u32.to_be_bytes());
+    // Entry and hdlr as in the source.
+    assert_eq!(
+        bytes(&f, a.entries[0].range),
+        bytes(&source, st.entries[0].range)
+    );
+    assert_eq!(bytes(&f, a.entries[0].range), &mp4a()[..]);
+    assert_eq!(bytes(&f, a.hdlr), bytes(&source, st.hdlr));
+    // The sgpd of stbl byte for byte; smhd and dinf rebuilt; one trex per track.
+    let head_boxes: Vec<([u8; 4], Vec<u8>)> = a.other_boxes[..a.fragment_other_from]
+        .iter()
+        .map(|(k, e)| (k.0, bytes(&f, *e).to_vec()))
+        .collect();
+    assert!(head_boxes.contains(&(*b"sgpd", roll_sgpd())));
+    assert!(head_boxes.contains(&(*b"smhd", fbx(b"smhd", 0, 0, &[0; 4]))));
+    let trex = fbx(b"trex", 0, 0, &words(&[2, 1, 0, 0, 0]));
+    assert!(f.windows(trex.len()).any(|w| w == trex));
+    // Samples: bytes, decode times (the lead added), durations (the last included), flags.
+    let c = AtomicBool::new(false);
+    let got: Vec<Sample> = a
+        .samples(Cursor::new(&f[..]), &Limits::default(), &c)
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got.len(), 6);
+    for (g, s) in got.iter().zip(&ss) {
+        assert_eq!(
+            (g.dts, g.duration, g.cto, g.sync, g.flags),
+            (s.dts + 4800, s.duration, 0, true, Some(0))
+        );
+        assert_eq!(bytes(&f, g.range), bytes(&source, s.range));
+    }
+    // One sbgp per traf, cut from the runs 2 x 1, 1 x 0, 3 x 1 by sample number: samples 1 | 2-4
+    // | 5-6. Membership 1, 1, 0, 1, 1, 1 as in the source.
+    let sbgps: Vec<Vec<u8>> = a.other_boxes[a.fragment_other_from..]
+        .iter()
+        .filter(|(k, _)| k.0 == *b"sbgp")
+        .map(|(_, e)| bytes(&f, *e).to_vec())
+        .collect();
+    assert_eq!(
+        sbgps,
+        [
+            sbgp_box(&[(1, 1)]),
+            sbgp_box(&[(1, 1), (1, 0), (1, 1)]),
+            sbgp_box(&[(2, 1)]),
+        ]
+    );
+    // The video is unchanged; sidx covers the audio too.
+    let v = samples(&m, &f);
+    assert_eq!(v.len(), 3);
+    assert_eq!(bytes(&f, v[2].range), &[3]);
+    let x = sidx_of(&m, &f, head_len);
+    let total: usize = x.refs.iter().map(|r| r.0 as usize).sum();
+    assert_eq!(total, f.len() - head_len);
+    assert_eq!(x.refs.iter().map(|r| r.1).collect::<Vec<_>>(), [20, 20, 20]);
+    // read_movie gives the same.
+    let rm = read_movie(Cursor::new(&f[..]), &Limits::default(), &c).unwrap();
+    assert_eq!(rm, m);
+    // Without sample groups the brands stay iso5, iso6, av01.
+    let (g, _) = aac_copy(&audio_source(2, b"soun", stsd_of(&[mp4a()]), &[], None));
+    assert_eq!(&g[..28], b"\0\0\0\x1cftypiso5\0\0\0\0iso5iso6av01");
+}
+
+#[test]
+fn aac_traf_layout() {
+    // The second fragment: mfhd, the video traf of one sample, the audio traf of three samples
+    // with its sbgp of three runs; mdat holds the video byte, then the audio bytes.
+    let source = aac();
+    let (f, _) = aac_copy(&source);
+    let moofs: Vec<_> = top(&f).into_iter().filter(|b| b.0 == *b"moof").collect();
+    let (_, at, size) = moofs[1];
+    let mdat: Vec<u8> = (0..64).map(|i| (i % 251) as u8).collect();
+    let sbgp = sbgp_box(&[(1, 1), (1, 0), (1, 1)]);
+    let moof_len = 8 + 16 + (64 + 12) + (64 + 3 * 12 + sbgp.len());
+    assert_eq!(size, moof_len);
+    let audio_traf = bx(
+        b"traf",
+        &cat(&[
+            &fbx(b"tfhd", 0, 0x02_0000, &words(&[2])),
+            &fbx(b"tfdt", 1, 0, &(4800u64 + 1024).to_be_bytes()),
+            &fbx(
+                b"trun",
+                0,
+                0x701,
+                &cat(&[
+                    &words(&[3, (moof_len + 8 + 1) as u32]),
+                    &words(&[1024, 4, 0, 1024, 5, 0, 1024, 6, 0]),
+                ]),
+            ),
+            &sbgp,
+        ]),
+    );
+    assert_eq!(&f[at + size - audio_traf.len()..at + size], &audio_traf[..]);
+    assert_eq!(
+        &f[at + size..at + size + 8 + 1 + 15],
+        &cat(&[&words(&[8 + 1 + 15]), b"mdat", &[2], &mdat[3..18]])[..]
+    );
+}
+
+#[test]
+fn copied_track_unsupported() {
+    let unsupported = |f: &[u8], what| assert_eq!(copy_track(f, 0), Err(Error::Unsupported(what)));
+    let src = |stsd: Vec<u8>, extra: &[Vec<u8>]| audio_source(2, b"soun", stsd, extra, None);
+    unsupported(
+        &audio_source(2, b"text", stsd_of(&[mp4a()]), &[], None),
+        "handler",
+    );
+    unsupported(&src(stsd_of(&[mp4a(), mp4a()]), &[]), "sample entries");
+    unsupported(&src(stsd_of(&[]), &[]), "sample entries");
+    unsupported(
+        &src(stsd_of(&[audio_entry(b"Opus", 0, &[])]), &[]),
+        "sample entry",
+    );
+    // QuickTime sound description versions 1 and 2 (16 and 36 more bytes) and a `wave` child.
+    unsupported(
+        &src(stsd_of(&[audio_entry(b"mp4a", 1, &[0; 16])]), &[]),
+        "mp4a version",
+    );
+    unsupported(
+        &src(stsd_of(&[audio_entry(b"mp4a", 2, &[0; 36])]), &[]),
+        "mp4a version",
+    );
+    let wave = bx(b"wave", &cat(&[&bx(b"frma", b"mp4a"), &esds()]));
+    unsupported(
+        &src(stsd_of(&[audio_entry(b"mp4a", 0, &wave)]), &[]),
+        "wave",
+    );
+    let wave_second = cat(&[&esds(), &wave]);
+    unsupported(
+        &src(stsd_of(&[audio_entry(b"mp4a", 0, &wave_second)]), &[]),
+        "wave",
+    );
+    for kind in [
+        "sdtp", "padb", "stdp", "subs", "stps", "stsh", "saiz", "saio",
+    ] {
+        let k: [u8; 4] = kind.as_bytes().try_into().unwrap();
+        unsupported(&src(stsd_of(&[mp4a()]), &[bx(&k, &[0; 4])]), kind);
+    }
+    // A traf-level sbgp: the writer's own copy has one per traf.
+    let (copy, _) = aac_copy(&aac());
+    assert_eq!(
+        copy_track(&copy, 1),
+        Err(Error::Unsupported("fragment sample groups"))
+    );
+    // A traf-level sgpd without sbgp, and traf-level saiz and sdtp: a fragmented track whose
+    // handler is set to soun after parsing.
+    let in_traf = |child: Vec<u8>| {
+        let f = frag_file(1, &[trex(1, 1, 10, 4, 0)], move |_, _| {
+            moof(&[traf(&[tfhd(1, 0x2_0000, &[]), child.clone()])])
+        });
+        let mut m = parse(&f);
+        m.tracks[0].handler.0 = *b"soun";
+        let c = AtomicBool::new(false);
+        CopiedTrack::read(
+            &m,
+            &m.tracks[0],
+            Cursor::new(&f[..]),
+            &Limits::default(),
+            &c,
+        )
+    };
+    assert_eq!(
+        in_traf(roll_sgpd()),
+        Err(Error::Unsupported("fragment sample groups"))
+    );
+    for kind in ["saiz", "sdtp"] {
+        let k: [u8; 4] = kind.as_bytes().try_into().unwrap();
+        assert_eq!(in_traf(bx(&k, &[0; 4])), Err(Error::Unsupported(kind)));
+    }
+    // A group_description_index past 0xFFFF reads as fragment-local in a traf.
+    for index in [0x1_0000, 0x1_0001] {
+        unsupported(
+            &src(stsd_of(&[mp4a()]), &[sbgp_box(&[(6, index)])]),
+            "group index",
+        );
+    }
+    // Edit lists an audio copy does not carry.
+    for e in [&[(1, 0), (1, 0)][..], &[(100, -1)], &[(1, -2)]] {
+        let f = audio_source(2, b"soun", stsd_of(&[mp4a()]), &[], Some(edts_v0(e)));
+        unsupported(&f, "edit list");
+    }
+    // What is allowed: no sbgp, an entry without children, bytes after the children that are
+    // not a box, an index of 0xFFFF.
+    let ok = |f: &[u8]| assert!(copy_track(f, 0).is_ok());
+    ok(&src(stsd_of(&[mp4a()]), &[]));
+    ok(&src(stsd_of(&[audio_entry(b"mp4a", 0, &[])]), &[]));
+    ok(&src(
+        stsd_of(&[audio_entry(b"mp4a", 0, &cat(&[&esds(), &[0; 4]]))]),
+        &[],
+    ));
+    ok(&src(stsd_of(&[mp4a()]), &[sbgp_box(&[(6, 0xFFFF)])]));
+    let two = parse(&movie_two_tracks());
+    let c = AtomicBool::new(false);
+    let f = movie_two_tracks();
+    assert!(
+        CopiedTrack::read(
+            &two,
+            &two.tracks[1],
+            Cursor::new(&f[..]),
+            &Limits::default(),
+            &c
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn copied_track_malformed_sbgp() {
+    let bad = Err(Error::Malformed("sbgp"));
+    let src = |sbgp: Vec<u8>| audio_source(2, b"soun", stsd_of(&[mp4a()]), &[sbgp], None);
+    // More samples than the track has, version 2, a run missing.
+    assert_eq!(copy_track(&src(sbgp_box(&[(4, 1), (3, 1)])), 0), bad);
+    let v2 = fbx(b"sbgp", 2, 0, &cat(&[b"roll", &words(&[0])]));
+    assert_eq!(copy_track(&src(v2), 0), bad);
+    let short = fbx(b"sbgp", 0, 0, &cat(&[b"roll", &words(&[2, 1, 1])]));
+    assert_eq!(copy_track(&src(short), 0), bad);
+}
+
+#[test]
+fn audio_writer_errors() {
+    let s = src(1000, 600);
+    let audio = [copy_track(&aac(), 0).unwrap()];
+    let c = AtomicBool::new(false);
+    let l = Limits::default();
+    // Track ids: equal to the video's, or twice the same.
+    let same_as_video =
+        [copy_track(&audio_source(1, b"soun", stsd_of(&[mp4a()]), &[], None), 0).unwrap()];
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &same_as_video;
+    assert_eq!(
+        MovieWriter::new(Vec::new(), &sp, &l, &c).err(),
+        Some(Error::Malformed("track id"))
+    );
+    let twice = [audio[0].clone(), audio[0].clone()];
+    sp.audio = &twice;
+    assert_eq!(
+        MovieWriter::new(Vec::new(), &sp, &l, &c).err(),
+        Some(Error::Malformed("track id"))
+    );
+
+    sp.audio = &audio;
+    let fresh = || {
+        let mut w = MovieWriter::new(Vec::new(), &sp, &l, &c).unwrap();
+        w.push(1, ws(20, KEY), &[1]).unwrap();
+        w
+    };
+    let a = |cto| WriteSample {
+        duration: 1024,
+        cto,
+        flags: 0,
+    };
+    assert_eq!(
+        fresh().push(3, a(0), &[1]),
+        Err(Error::Malformed("track id"))
+    );
+    assert_eq!(fresh().push(2, a(0), &[]), Err(Error::Malformed("sample")));
+    assert_eq!(
+        fresh().push(2, a(5), &[1]),
+        Err(Error::Unsupported("composition offset"))
+    );
+    // Audio after the last video fragment with no video sample of its own.
+    let mut w = fresh();
+    w.cut().unwrap();
+    w.push(2, a(0), &[1]).unwrap();
+    assert_eq!(w.finish().err(), Some(Error::Malformed("fragment")));
+    // Audio only in a fragment: cut refuses it too.
+    let mut w = fresh();
+    w.cut().unwrap();
+    w.push(2, a(0), &[1]).unwrap();
+    assert_eq!(w.cut(), Err(Error::Malformed("fragment")));
+}
+
+#[test]
+fn write_sample_copy() {
+    let s = Sample {
+        number: 1,
+        range: Extent::default(),
+        dts: 0,
+        duration: 1024,
+        cto: 0,
+        sync: true,
+        entry: 1,
+        flags: None,
+    };
+    assert_eq!(WriteSample::copy(&s), ws(1024, 0));
+    let not_sync = Sample { sync: false, ..s };
+    assert_eq!(WriteSample::copy(&not_sync), ws(1024, 0x0001_0000));
+    let frag = Sample {
+        flags: Some(0x0200_0000),
+        cto: -3,
+        ..s
+    };
+    assert_eq!(
+        WriteSample::copy(&frag),
+        WriteSample {
+            duration: 1024,
+            cto: -3,
+            flags: 0x0200_0000
+        }
+    );
 }

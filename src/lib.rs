@@ -144,12 +144,16 @@
 //! `sidx`), and the file is the head, then the body. The track headers (`mvhd`, `tkhd`,
 //! `mdhd`, `hdlr`) are the source's ([`Movie::mvhd`], [`Track::mdhd`], ...), with the durations
 //! written anew. The memory is one fragment plus 8 bytes per fragment, charged to `max_alloc`.
-//! See `docs/fmp4-writer.md` and the example on [`MovieWriter`].
+//! [`CopiedTrack::read`] takes an `mp4a` track of the source for the writer to copy next to the
+//! video (entry, `hdlr`, `sgpd` byte for byte, `sbgp` cut per fragment, at most an offset edit);
+//! [`copy_edits`] gives the video edit list of a copy whose decode times are shifted. See
+//! `docs/fmp4-writer.md` and the example on [`MovieWriter`].
 //!
 //! # Resource limits
 //!
 //! `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of
-//! [`Track`], [`write_avif`] and [`MovieWriter::new`] take [`Limits`] and a cancel flag
+//! [`Track`], [`write_avif`], [`MovieWriter::new`] and [`CopiedTrack::read`] take [`Limits`]
+//! and a cancel flag
 //! (`&AtomicBool`); the `Heif` graph accessors work on the already-bounded graph.
 //!
 //! - `max_alloc` (default 256 MiB) is the enforced peak of the working memory of one call: each
@@ -223,7 +227,10 @@ pub use movie::{
     Sample, SampleEntry, Samples, Track, VideoEntry, parse_movie, read_movie,
 };
 pub use movie::{ApertureDim, BoxFacts, MetaBox, MetaForm, RawBoxes, Tapt, children};
-pub use movie_write::{Av1Track, MovieSpec, MovieWriter, TrackHeader, WriteSample, video_flags};
+pub use movie_write::{
+    Av1Track, CopiedTrack, EditCopy, MovieSpec, MovieWriter, TrackHeader, WriteSample, copy_edits,
+    video_flags,
+};
 pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, Rect};
 pub use transform::{
     Chroma, Plane, Planes, Samples as PlaneSamples, apply_transforms, transformed_size,

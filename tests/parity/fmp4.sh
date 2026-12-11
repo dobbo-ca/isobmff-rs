@@ -5,12 +5,17 @@
 #                            represent is rewritten with isobmff::MovieWriter; ffprobe must read the
 #                            same packets from the source and the rewrap, without errors, ffmpeg must
 #                            decode both to the same frames, and the rewraps go through gate 5
-#                            (isobmff-oracle mp4 against ffprobe); the report is summary.md and
-#                            fmp4.diff; the caller writes `status` (0 only when every gate passed)
+#                            (isobmff-oracle mp4 against ffprobe); a rewrap with audio (the
+#                            `soun` tracks copied by fmp4w) must give the same audio packets
+#                            (ffmpeg -c copy -f framemd5) as the source; each av01 .mp4 is also
+#                            muxed with a corpus AAC track (stream copy) so that this runs; the report
+#                            is summary.md and fmp4.diff; the caller writes `status` (0 only when
+#                            every gate passed)
 # Binaries on PATH: fmp4w (examples/fmp4w.rs), isobmff-oracle (examples/oracle.rs), ffprobe,
 # ffmpeg and gawk. The corpus is the BuildKit cache mount of fetch.sh at /data, as in run.sh.
 # Environment: FMP4_MIN_EQUAL (default 3): the least number of files whose decoded frames are
-# compared and equal, so a decoder that did not work fails the gate instead of passing it empty.
+# compared and equal, so a decoder that did not work fails the gate instead of passing it empty;
+# FMP4_MIN_AUDIO (default 1): the least number of rewraps whose audio packets are compared.
 set -u
 export LC_ALL=C
 W=/work-fmp4
@@ -46,12 +51,34 @@ packets() {
     awk -v id="$3" '($1 == "s" || $1 == "at") && $2 == id { if ($1 == "s") $4 = "-"; print }'
 }
 
+# mixes: the corpus has no av01 MP4 with audio, so every av01 .mp4 of $W/files is muxed (stream
+# copy, no encoder) with the first AAC track of a corpus .mp4; ffmpeg's mov muxer writes the AAC
+# edit list and `roll` sample group. Prints "mix__name<TAB>path" per mixed file.
+mixes() {
+  mkdir -p $W/mix; : > $W/av1; aac=
+  while IFS=$tab read -r n f; do
+    case $f in *.mp4) ;; *) continue ;; esac
+    c=" $(ffprobe -v error -show_entries stream=codec_name -of csv=p=0 "$f" 2> /dev/null | tr '\n' ' ')"
+    case $c in *" av1 "*) printf '%s\t%s\n' "$n" "$f" >> $W/av1 ;; esac
+    if [ -z "$aac" ]; then case $c in *" aac "*) aac=$f ;; esac; fi
+  done < $W/files
+  [ -n "$aac" ] || return 0
+  while IFS=$tab read -r n f; do
+    ffmpeg -nostdin -v error -i "$f" -i "$aac" -map 0:v:0 -map 1:a:0 -c copy -shortest "$W/mix/$n" 2> /dev/null &&
+      printf 'mix__%s\t%s\n' "$n" "$W/mix/$n"
+  done < $W/av1
+}
+
 full() {
   REP=$1 bad=0
   rm -rf $W; mkdir -p "$REP" $W/out $W/m $W/t
   corpus > $W/files
-  total=0 rewrapped=0 equal=0 skipped=0 undecodable=0
+  mixes > $W/mixed; cat $W/mixed >> $W/files
+  total=0 rewrapped=0 equal=0 skipped=0 undecodable=0 audio=0 dropped=0
+  mixed=$(wc -l < $W/mixed); mixed=$((mixed + 0))
+  MIN_AUDIO=${FMP4_MIN_AUDIO:-1}
   : > $W/d-fmp4w; : > $W/d-packets; : > $W/d-stderr; : > $W/d-decode; : > $W/d-diff; : > $W/d-gate5
+  : > $W/d-audio
   : > $W/skip-reasons
   while IFS=$tab read -r n f; do
     total=$((total + 1))
@@ -72,6 +99,19 @@ full() {
     fi
     if [ "$(cat $W/t/b.rc)" != 0 ] || [ -s $W/t/b.err ]; then
       { echo "=== $n"; head -n 10 $W/t/b.err; } >> $W/d-stderr
+    fi
+    # (e) the same audio packets (times, sizes, hashes), when the rewrap carries audio.
+    if [ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$W/out/$n" 2> /dev/null)" ]; then
+      audio=$((audio + 1))
+      ffmpeg -v error -i "$f" -map 0:a -c copy -f framemd5 - > $W/a.fmd5 2> /dev/null
+      ffmpeg -v error -i "$W/out/$n" -map 0:a -c copy -f framemd5 - > $W/b.fmd5 2> /dev/null
+      if [ ! -s $W/b.fmd5 ] || ! cmp -s $W/a.fmd5 $W/b.fmd5; then
+        { echo "=== $n (audio)"; diff $W/a.fmd5 $W/b.fmd5 | head -n 40; } >> $W/d-audio
+      fi
+    elif grep -q '^audio not copied' $W/err; then
+      # fmp4w refused the soun tracks (CopiedTrack::read); a mixed file must keep its audio.
+      dropped=$((dropped + 1))
+      case $n in mix__*) echo "$n${tab}$(grep '^audio not copied' $W/err | head -n 1)" >> $W/d-audio ;; esac
     fi
     # (c) the same decoded frames.
     ffmpeg -v error -i "$f" -map "0:i:$id" -f md5 - > $W/a.md5 2> /dev/null || {
@@ -101,6 +141,8 @@ full() {
   done
 
   [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
+  [ "$audio" -ge "$MIN_AUDIO" ] ||
+    echo "only $audio rewraps with audio compared, want at least $MIN_AUDIO" >> $W/d-cover
   {
     echo "## isobmff-rs fragmented MP4 writer: rewrap parity"; echo
     ffprobe -version | head -n 1; echo
@@ -108,6 +150,9 @@ full() {
     echo "| corpus files | $total |"
     echo "| skipped, no av01 track or not representable | $skipped |"
     echo "| rewrapped | $rewrapped |"
+    echo "| av01 files muxed with an AAC track (mix__) | $mixed |"
+    echo "| rewrapped with audio, audio packets compared | $audio |"
+    echo "| rewrapped without their audio (CopiedTrack::read refused it) | $dropped |"
     echo "| source not decodable by ffmpeg, not compared | $undecodable |"
     echo "| decoded frames equal | $equal |"
     if [ -s $W/skip-reasons ]; then
@@ -122,9 +167,10 @@ full() {
   gate "8c ffmpeg decodes the rewraps" $W/d-decode
   gate "8c decoded source equals decoded rewrap" $W/d-diff
   gate "8d gate 5 on the rewraps" $W/d-gate5
-  gate "8 coverage: equal decodes >= $MIN" $W/d-cover
+  gate "8e audio packets of source and rewrap equal" $W/d-audio
+  gate "8 coverage: equal decodes >= $MIN, audio compares >= $MIN_AUDIO" $W/d-cover
   : > $W/all.diff
-  for d in d-fmp4w d-packets d-stderr d-decode d-diff d-gate5 d-cover; do
+  for d in d-fmp4w d-packets d-stderr d-decode d-diff d-gate5 d-audio d-cover; do
     [ -s $W/$d ] && { echo "=== $d"; cat $W/$d; } >> $W/all.diff
   done
   if [ -s $W/all.diff ]; then

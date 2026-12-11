@@ -244,6 +244,7 @@ fn decode_and_composition_times() {
         number: 1,
         range: Default::default(),
         dts: i64::MAX,
+        duration: 0,
         cto: 5,
         sync: true,
         entry: 1,

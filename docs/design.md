@@ -54,7 +54,7 @@ src/
   metadata.rs   Exif / XMP item extraction
   movie/        MP4/MOV tracks: moov, sample tables kept as ranges, the sample walk (see "MP4/MOV tracks")
   write.rs      write_avif: still-image AVIF writer (docs/writer.md)
-  movie_write.rs  MovieWriter: fragmented MP4 writer of an av01 track (docs/fmp4-writer.md)
+  movie_write.rs  MovieWriter: fragmented MP4 writer of an av01 track and copied mp4a tracks (docs/fmp4-writer.md)
 ```
 
 ## Input model
@@ -464,6 +464,7 @@ pub struct Sample {
     pub number: u64,         // 1-based decode order: moov samples, then fragment samples in file order
     pub range: Extent,       // absolute file range of the sample bytes
     pub dts: i64,            // decode time, media timescale, no edit list
+    pub duration: u32,       // decode duration: stts delta, or trun/tfhd/trex duration
     pub cto: i32,            // composition offset (ctts or trun), 0 when there is none
     pub sync: bool,
     pub entry: u32,          // sample description index (1-based) into Track::entries
