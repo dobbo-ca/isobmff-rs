@@ -287,8 +287,8 @@ impl CopiedTrack {
     /// `u64`, a `segment_duration` that does not fit, a decode end past `u64` or a decode time
     /// below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
-    /// `"mp4a"` for an entry that is not one whole box, `"smhd"` for an `smhd` too short for its
-    /// balance, `"sbgp"` for an `sbgp` that is not one
+    /// `"mp4a"` for an entry that is not one whole box, `"smhd"` for an `smhd` that is not one
+    /// whole box of 16 bytes, `"sbgp"` for an `sbgp` that is not one
     /// whole box of version 0 or 1 whose runs fit or that covers more samples than the track
     /// has. Those of [`Track::samples`] for the samples read; [`Error::Truncated`],
     /// [`Error::Io`] from the reader; [`Error::LimitExceeded`] `Alloc`; [`Error::OutOfMemory`];
@@ -2117,6 +2117,31 @@ fn edts(o: &mut Out, edits: &[Edit]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whole_entry_and_smhd() {
+        let mp4a = [&[0, 0, 0, 12][..], b"mp4a", &[0; 4]].concat();
+        assert_eq!(check_box(b"mp4a", &mp4a, "mp4a"), Ok(()));
+        // A size that is not the length, a short box, another type.
+        let longer = [&mp4a[..], &[0]].concat();
+        for b in [&longer[..], &mp4a[..7], &mp4a[..11]] {
+            assert_eq!(check_box(b"mp4a", b, "mp4a"), Err(Error::Malformed("mp4a")));
+        }
+        assert_eq!(
+            check_box(b"smhd", &mp4a, "mp4a"),
+            Err(Error::Malformed("mp4a"))
+        );
+        // `smhd`: 16 bytes exactly.
+        let smhd = [&[0, 0, 0, 16][..], b"smhd", &[0; 4], &[1, 2, 0, 0]].concat();
+        assert_eq!(smhd_balance(&smhd), Ok([1, 2]));
+        let mut long = [&smhd[..], &[0]].concat();
+        long[3] = 17;
+        let mut short = smhd[..15].to_vec();
+        short[3] = 15;
+        for b in [long, short] {
+            assert_eq!(smhd_balance(&b), Err(Error::Malformed("smhd")));
+        }
+    }
 
     #[test]
     fn fragment_size_bounds() {
