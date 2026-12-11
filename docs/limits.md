@@ -1,6 +1,6 @@
 # Limits
 
-`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie` and the sample walks of `Track` take `&Limits` and a cancel flag; the `Heif` graph accessors do not (they work on the bounded graph). Each cap has its own `Limit` variant;
+`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `write_avif` and `MovieWriter::new` take `&Limits` and a cancel flag; the `Heif` graph accessors do not (they work on the bounded graph). Each cap has its own `Limit` variant;
 exceeding it gives `Error::LimitExceeded(Limit::X)` (`Error::class()`: `limit-` plus the kebab-case
 name, for example `limit-grid-tiles`). Allocations from input sizes are charged to `max_alloc`
 before they happen (`Budget::vec`).
@@ -20,6 +20,7 @@ before they happen (`Budget::vec`).
 | `max_meta_bytes` | 64 MiB | size of the `meta` or `mini` box (and of the `ftyp` payload) that `read` copies, and of each top-level `meta` or `udta` box that `read_movie` copies to scan; `parse` and `parse_movie` have no such cap | - |
 | `max_metadata_bytes` | 64 MiB | one Exif or XMP item returned by `metadata()` | max_memory_block_size 4 GiB |
 | `max_moov_bytes` | 64 MiB | size of the `moov` box, of each `moof` box (and of the `ftyp` payload) that `read_movie` copies; `parse_movie` has no such cap | - |
+| `max_fragments` | 43 200 | fragments (`moof` + `mdat`) one `MovieWriter` writes; never more than 65 535 | - |
 
 ## Why these values
 
@@ -96,6 +97,19 @@ are not charged. So `max_alloc` must be above the file size plus about twice the
 alpha item, and `max_metadata_bytes` against the Exif (with its 4-byte prefix) and XMP bytes, so a
 file the writer writes reads back with the same `Limits`. The cancel flag is checked at the start,
 after the plan and before each item is copied.
+
+## Fragmented MP4 writer
+
+`MovieWriter` (docs/fmp4-writer.md) takes `&Limits` and the cancel flag in `new`, and keeps one
+`max_alloc` ledger for its whole life. It charges, before they grow (doubling): the open
+fragment's `trun` records (12 bytes per sample) and sample bytes, given back after each `cut`; the
+`moof` of a fragment while it is written; one 8-byte `sidx` entry per written fragment; the samples
+of the last second for `btrt` (16 bytes each). `finish` charges the head (the caller's header and
+entry-child bytes, 12 bytes per fragment and 2 KiB). The caller's slices are not charged. So
+`max_alloc` must be above about twice the largest fragment plus the head. `max_fragments`
+(default 43 200, 24 hours of 2-second fragments) caps the fragments; the writer also caps them at
+65 535, the 16-bit `sidx` `reference_count`. The cancel flag is checked in `new`, `push`, `cut`
+and `finish`.
 
 ## Compared with libheif
 

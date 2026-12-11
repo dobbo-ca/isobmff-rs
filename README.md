@@ -3,7 +3,8 @@
 Parses ISO-BMFF: HEIF (HEIC), AVIF (with the `mini` box) and the tracks of MP4/MOV/3GP/AVIS files. It decodes no pixels.
 It gives the item graph of a file (primary image, tiles, alpha, depth, thumbnails, gain map, Exif/XMP) and the keyframe
 byte ranges of a track; every coded item is a codec configuration record plus byte ranges of the file. hevc-rs and
-av1-rs decode those bytes; exif-rs parses the Exif and XMP bytes. Pure Rust, no dependencies, `#![forbid(unsafe_code)]`,
+av1-rs decode those bytes; exif-rs parses the Exif and XMP bytes. It writes still AVIF files and fragmented MP4 files
+of an `av01` track. Pure Rust, no dependencies, `#![forbid(unsafe_code)]`,
 bounded on hostile input. libheif, libavif and ffprobe are the parity oracles in CI.
 
 ```toml
@@ -49,9 +50,22 @@ let image = AvifImage {
 let file = write_avif(&image, &limits, &cancel)?;
 ```
 
+## Writing fragmented MP4
+
+`MovieWriter` writes an `av01` track as a fragmented MP4 (ISO/IEC 14496-12 movie fragments, AV1-ISOBMFF): each fragment (`moof` + `mdat`) goes to a `Write` sink as soon as you cut it, and `finish` returns the head (`ftyp`, `moov`, `sidx`); the file is the head, then the body. The track headers are the source's (`Movie::mvhd`, `Track::tkhd`, `Track::mdhd`, `Track::hdlr`) with the durations written anew. It holds one fragment plus 8 bytes per fragment, charged to `max_alloc`. Contract, layout and rules: [docs/fmp4-writer.md](docs/fmp4-writer.md).
+
+```rust
+use isobmff::{MovieWriter, WriteSample, video_flags};
+
+let mut w = MovieWriter::new(body_sink, &spec, &limits, &cancel)?;   // spec: MovieSpec, from the source
+w.push(track_id, WriteSample { duration, cto: 0, flags: video_flags(true, true, false) }, &obus)?;
+// ... more samples; w.cut()? before each keyframe that starts a fragment
+let (head, body_sink) = w.finish()?;                                   // store head, then the body
+```
+
 ## Resource limits
 
-`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track` and `apply_transforms` take `&Limits` and a cancel flag (`&AtomicBool`); there is no unlimited entry point. Each limit returns `Error::LimitExceeded(Limit::...)`; no thread is ever spawned; the cancel flag makes a call return `Error::Cancelled`. Details: [docs/limits.md](docs/limits.md).
+`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `apply_transforms`, `write_avif` and `MovieWriter::new` take `&Limits` and a cancel flag (`&AtomicBool`); there is no unlimited entry point. Each limit returns `Error::LimitExceeded(Limit::...)`; no thread is ever spawned; the cancel flag makes a call return `Error::Cancelled`. Details: [docs/limits.md](docs/limits.md).
 
 | Field | Default | Unit | Error (`Limit::...`) |
 |---|---|---|---|
@@ -68,8 +82,10 @@ let file = write_avif(&image, &limits, &cancel)?;
 | `max_meta_bytes` | 64 MiB | bytes of `meta` (or `mini`) copied by `read`, and of each top-level `meta`/`udta` copied by `read_movie` | `MetaBytes` |
 | `max_metadata_bytes` | 64 MiB | bytes of one Exif or XMP item | `MetadataBytes` |
 | `max_moov_bytes` | 64 MiB | bytes of `moov`, and of each `moof`, copied by `read_movie` | `MoovBytes` |
+| `max_fragments` | 43 200 | fragments written by one `MovieWriter` (at most 65 535) | `Fragments` |
 
 ## Docs
 [design](docs/design.md), [parity](docs/parity.md), [limits](docs/limits.md), [threading](docs/threading.md), [safety](docs/safety.md),
 [fuzzing](docs/fuzzing.md), [benchmarks](docs/benchmarks.md), [dependencies](docs/dependencies.md), [testing](docs/testing.md),
-[gain maps](docs/gainmap.md), [corpus](docs/corpus.md), [transforms](docs/transforms.md), [AVIF writer](docs/writer.md).
+[gain maps](docs/gainmap.md), [corpus](docs/corpus.md), [transforms](docs/transforms.md), [AVIF writer](docs/writer.md),
+[fragmented MP4 writer](docs/fmp4-writer.md).

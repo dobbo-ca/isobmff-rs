@@ -15,7 +15,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use common::*;
-use isobmff::{Error, Heif, Limits};
+use isobmff::{
+    Av1Track, Error, Heif, Limits, MovieSpec, MovieWriter, Nclx, TrackHeader, WriteSample,
+    video_flags,
+};
 
 struct Counting;
 
@@ -223,6 +226,63 @@ fn kept_movie(over: &mut Vec<String>, what: &str, file: &[u8]) {
     }
 }
 
+/// The peak heap of a `MovieWriter` that writes `n` fragments of 10 samples of 1000 bytes to a
+/// sink that keeps nothing.
+fn writer_peak(n: usize) -> usize {
+    let mvhd = mvhd(1000, 0);
+    let tkhd = tkhd(1, 64, 48, IDENTITY);
+    let mdhd = mdhd(600, 0);
+    let hdlr = hdlr(b"vide");
+    let spec = MovieSpec {
+        mvhd: &mvhd[8..],
+        video: Av1Track {
+            header: TrackHeader {
+                tkhd: &tkhd[8..],
+                mdhd: &mdhd[8..],
+                hdlr: &hdlr,
+                edits: &[],
+                start: 0,
+            },
+            width: 64 << 16,
+            height: 48 << 16,
+            entry_width: 64,
+            entry_height: 48,
+            av1c: &[0x81, 0, 0x0c, 0],
+            colr: Nclx {
+                primaries: 1,
+                transfer: 1,
+                matrix: 1,
+                full_range: false,
+            },
+            pasp: None,
+            mdcv: None,
+            clli: None,
+            amve: None,
+            clap: None,
+        },
+    };
+    let data = vec![7u8; 1000];
+    let c = AtomicBool::new(false);
+    let (r, used) = peak(|| -> Result<usize, Error> {
+        let mut w = MovieWriter::new(std::io::sink(), &spec, &Limits::default(), &c)?;
+        for _ in 0..n {
+            for i in 0..10 {
+                let flags = video_flags(i == 0, i == 0, false);
+                let s = WriteSample {
+                    duration: 60,
+                    cto: 0,
+                    flags,
+                };
+                w.push(1, s, &data)?;
+            }
+            w.cut()?;
+        }
+        w.finish().map(|(head, _)| head.len())
+    });
+    assert!(r.is_ok());
+    used
+}
+
 #[test]
 fn id_lists_are_bounded_by_the_items_not_the_references() {
     let mut over = Vec::new();
@@ -245,6 +305,15 @@ fn id_lists_are_bounded_by_the_items_not_the_references() {
         "movie, 2 000 udta/meta/uuid x 3",
         &movie_raw(2_000),
     );
+
+    // The fragment writer holds one fragment: 1000 fragments cost more than 10 only by their
+    // `sidx` entries (8 bytes each while writing, doubling, and 12 in the head).
+    let (few, lots) = (writer_peak(10), writer_peak(1000));
+    if lots > few + 990 * (16 + 12) + SLACK {
+        over.push(format!(
+            "MovieWriter: 10 fragments {few} bytes, 1000 fragments {lots} bytes"
+        ));
+    }
 
     let file = grid_dimg();
     let heif = parse(&file);

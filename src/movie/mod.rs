@@ -36,6 +36,8 @@ pub struct Movie {
     pub timescale: u32,
     /// `mvhd` duration in `timescale` ticks (version 0 widened).
     pub duration: u64,
+    /// The `mvhd` payload; empty (offset and length 0) without `mvhd`.
+    pub mvhd: Extent,
     /// One entry per `trak`, in file order.
     pub tracks: Vec<Track>,
     /// `moov` has an `mvex`: the file has movie fragments. Their samples are in the tracks.
@@ -105,6 +107,8 @@ pub struct Track {
     pub timescale: u32,
     /// `mdhd` duration in `timescale` ticks.
     pub duration: u64,
+    /// The `mdhd` payload.
+    pub mdhd: Extent,
     /// The `stsd` entries; the sample description index `i` is `entries[i - 1]`.
     pub entries: Vec<SampleEntry>,
     /// The `elst` entries (none without `elst`). The walks do not apply them.
@@ -275,6 +279,7 @@ impl Top {
             ftyp: self.ftyp,
             timescale: moov.timescale,
             duration: moov.duration,
+            mvhd: moov.mvhd,
             tracks: moov.tracks,
             fragmented: moov.fragmented,
             other_boxes: self.other,
@@ -546,6 +551,14 @@ fn whole(h: &BoxHeader) -> Extent {
     }
 }
 
+fn payload(h: &BoxHeader) -> Extent {
+    let p = h.payload();
+    Extent {
+        offset: p.start,
+        length: p.end.saturating_sub(p.start),
+    }
+}
+
 fn once<T>(slot: &mut Option<T>, v: T, what: &'static str) -> Result<(), Error> {
     if slot.is_some() {
         return Err(Error::Malformed(what));
@@ -557,6 +570,7 @@ fn once<T>(slot: &mut Option<T>, v: T, what: &'static str) -> Result<(), Error> 
 struct Moov {
     timescale: u32,
     duration: u64,
+    mvhd: Extent,
     tracks: Vec<Track>,
     fragmented: bool,
     raw: RawBoxes,
@@ -571,6 +585,7 @@ fn parse_moov(
     let mut m = Moov {
         timescale: 0,
         duration: 0,
+        mvhd: Extent::default(),
         tracks: Vec::new(),
         fragmented: false,
         raw: RawBoxes::default(),
@@ -583,7 +598,7 @@ fn parse_moov(
         match &c.kind.0 {
             b"mvhd" => once(
                 &mut mvhd,
-                time_header("mvhd", ctx.slice(c.payload())?)?,
+                (time_header("mvhd", ctx.slice(c.payload())?)?, payload(&c)),
                 "mvhd",
             )?,
             b"trak" => {
@@ -604,7 +619,7 @@ fn parse_moov(
             }
         }
     }
-    (m.timescale, m.duration) = mvhd.unwrap_or((0, 0));
+    ((m.timescale, m.duration), m.mvhd) = mvhd.unwrap_or_default();
     unique_ids(ctx.budget, &m.tracks)?;
     if m.fragmented {
         frag::finish_moov(ctx, trexes, &mut m.tracks)?;
@@ -950,6 +965,7 @@ pub(crate) fn parse_entry(
 struct Mdia {
     timescale: u32,
     duration: u64,
+    mdhd: Extent,
     handler: FourCc,
     hdlr: Extent,
     st: Stbl,
@@ -971,7 +987,7 @@ fn parse_mdia(
         match &c.kind.0 {
             b"mdhd" => once(
                 &mut mdhd,
-                time_header("mdhd", ctx.slice(c.payload())?)?,
+                (time_header("mdhd", ctx.slice(c.payload())?)?, payload(&c)),
                 "mdhd",
             )?,
             b"hdlr" => once(
@@ -983,12 +999,13 @@ fn parse_mdia(
             _ => keep(ctx.budget, other, &c)?,
         }
     }
-    let (timescale, duration) = mdhd.ok_or(Error::Malformed("mdhd"))?;
+    let ((timescale, duration), mdhd) = mdhd.ok_or(Error::Malformed("mdhd"))?;
     let (st, stsd) = minf.ok_or(Error::Malformed("minf"))?;
     let (handler, hdlr) = hdlr.ok_or(Error::Malformed("hdlr"))?;
     Ok(Mdia {
         timescale,
         duration,
+        mdhd,
         handler,
         hdlr,
         st,
@@ -1035,6 +1052,7 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
         hdlr: md.hdlr,
         timescale: md.timescale,
         duration: md.duration,
+        mdhd: md.mdhd,
         entries,
         edits: edits.unwrap_or_default(),
         sample_count: md.st.sizes.table.count,

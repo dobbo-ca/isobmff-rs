@@ -123,6 +123,7 @@ fn limit_classes() {
         (Limit::MetaBytes, "limit-meta-bytes"),
         (Limit::MetadataBytes, "limit-metadata-bytes"),
         (Limit::MoovBytes, "limit-moov-bytes"),
+        (Limit::Fragments, "limit-fragments"),
     ];
     for (l, class) in all {
         assert_eq!(Error::LimitExceeded(l).class(), class);

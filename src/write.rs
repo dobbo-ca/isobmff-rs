@@ -103,37 +103,37 @@ pub struct AvifImage<'a> {
 }
 
 /// A bounded byte buffer: the capacity is reserved once, so a write never reallocates.
-struct Out(Vec<u8>);
+pub(crate) struct Out(pub(crate) Vec<u8>);
 
 impl Out {
-    fn with_cap(n: usize) -> Result<Self, Error> {
+    pub(crate) fn with_cap(n: usize) -> Result<Self, Error> {
         let mut v = Vec::new();
         v.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
         Ok(Self(v))
     }
 
-    fn bytes(&mut self, b: &[u8]) {
+    pub(crate) fn bytes(&mut self, b: &[u8]) {
         self.0.extend_from_slice(b);
     }
 
-    fn u8(&mut self, n: u8) {
+    pub(crate) fn u8(&mut self, n: u8) {
         self.0.push(n);
     }
 
-    fn u16(&mut self, n: u16) {
+    pub(crate) fn u16(&mut self, n: u16) {
         self.bytes(&n.to_be_bytes());
     }
 
-    fn u32(&mut self, n: u32) {
+    pub(crate) fn u32(&mut self, n: u32) {
         self.bytes(&n.to_be_bytes());
     }
 
-    fn u64(&mut self, n: u64) {
+    pub(crate) fn u64(&mut self, n: u64) {
         self.bytes(&n.to_be_bytes());
     }
 
     /// Starts a box and returns the position of its size field for [`close`](Self::close).
-    fn open(&mut self, kind: &[u8; 4]) -> usize {
+    pub(crate) fn open(&mut self, kind: &[u8; 4]) -> usize {
         let at = self.0.len();
         self.u32(0);
         self.bytes(kind);
@@ -141,7 +141,7 @@ impl Out {
     }
 
     /// Starts a `FullBox` with the given version and flags 0.
-    fn full(&mut self, kind: &[u8; 4], version: u8) -> usize {
+    pub(crate) fn full(&mut self, kind: &[u8; 4], version: u8) -> usize {
         let at = self.open(kind);
         self.u8(version);
         self.bytes(&[0; 3]);
@@ -149,7 +149,7 @@ impl Out {
     }
 
     /// Writes the size of the box that [`open`](Self::open) started at `at`.
-    fn close(&mut self, at: usize) -> Result<(), Error> {
+    pub(crate) fn close(&mut self, at: usize) -> Result<(), Error> {
         let size = u32::try_from(self.0.len().saturating_sub(at))
             .map_err(|_| Error::LimitExceeded(Limit::Alloc))?;
         let field = self
@@ -161,7 +161,7 @@ impl Out {
     }
 }
 
-fn too_big() -> Error {
+pub(crate) fn too_big() -> Error {
     Error::LimitExceeded(Limit::Alloc)
 }
 
@@ -178,6 +178,21 @@ fn simple_box(kind: &[u8; 4], parts: &[&[u8]]) -> Result<Vec<u8>, Error> {
     }
     o.close(at)?;
     Ok(o.0)
+}
+
+/// A `colr` box of colour type `nclx`.
+pub(crate) fn colr_nclx(n: Nclx) -> Result<Vec<u8>, Error> {
+    let range = if n.full_range { 0x80 } else { 0 };
+    simple_box(
+        b"colr",
+        &[
+            b"nclx",
+            &n.primaries.to_be_bytes(),
+            &n.transfer.to_be_bytes(),
+            &n.matrix.to_be_bytes(),
+            &[range],
+        ],
+    )
 }
 
 /// One item of the file and the bytes `mdat` holds for it.
@@ -313,18 +328,7 @@ impl<'a> Plan<'a> {
             (simple_box(b"av1C", &[image.av1c])?, true),
         ];
         if let Some(n) = image.colour.nclx {
-            let range = if n.full_range { 0x80 } else { 0 };
-            let b = simple_box(
-                b"colr",
-                &[
-                    b"nclx",
-                    &n.primaries.to_be_bytes(),
-                    &n.transfer.to_be_bytes(),
-                    &n.matrix.to_be_bytes(),
-                    &[range],
-                ],
-            )?;
-            list.push((b, false));
+            list.push((colr_nclx(n)?, false));
         }
         if let Some(icc) = image.colour.icc {
             list.push((simple_box(b"colr", &[b"prof", icc])?, false));
@@ -465,7 +469,7 @@ impl<'a> Plan<'a> {
     }
 }
 
-fn check_av1c(av1c: &[u8]) -> Result<(), Error> {
+pub(crate) fn check_av1c(av1c: &[u8]) -> Result<(), Error> {
     if av1c.len() >= 4 && av1c.first() == Some(&0x81) {
         Ok(())
     } else {

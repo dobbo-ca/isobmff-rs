@@ -1,6 +1,6 @@
-/// Caps on one call. `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie` and
-/// the sample walks of `Track` take `&Limits` and a cancel flag; there is no unlimited entry
-/// point. The defaults are finite and far above every real phone and camera
+/// Caps on one call. `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`,
+/// the sample walks of `Track`, `write_avif` and `MovieWriter::new` take `&Limits` and a cancel
+/// flag; there is no unlimited entry point. The defaults are finite and far above every real phone and camera
 /// file (an iPhone 48 MP file has 48 tiles in one grid).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -53,6 +53,11 @@ pub struct Limits {
     /// [`read_movie`](crate::read_movie) copies (default 64 MiB).
     /// [`Limit::MoovBytes`](crate::Limit::MoovBytes).
     pub max_moov_bytes: usize,
+    /// The most fragments (`moof` + `mdat` pairs) that one
+    /// [`MovieWriter`](crate::MovieWriter) writes (default 43 200: 24 hours of 2-second
+    /// fragments). The `sidx` `reference_count` is 16 bits, so the writer caps it at 65 535
+    /// whatever this value. [`Limit::Fragments`](crate::Limit::Fragments).
+    pub max_fragments: usize,
 }
 
 impl Default for Limits {
@@ -71,6 +76,7 @@ impl Default for Limits {
             max_meta_bytes: 64 << 20,
             max_metadata_bytes: 64 << 20,
             max_moov_bytes: 64 << 20,
+            max_fragments: 43_200,
         }
     }
 }

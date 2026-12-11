@@ -360,6 +360,19 @@ Oracle for `isobmff::write_avif` (`src/write.rs`, docs/writer.md): libavif v1.4.
 
 `summary.md` gives the counts: files, skipped (with the reasons), rewrapped, not decodable, equal, different but known, loaded by libavif and by libheif.
 
+## Fragmented MP4 writer (tests/parity/fmp4.sh)
+
+Oracle for `isobmff::MovieWriter` (`src/movie_write.rs`, docs/fmp4-writer.md): the ffprobe and ffmpeg of the `parity-tools` stage (Debian bookworm ffmpeg 5.1, the same as gate 5; no new tool). It runs in the `parity` job of ci.yml as a fourth build (target `fmp4-report`, artifact `parity-fmp4`); like the other gates it does not run on pull requests.
+
+**What it does.** For every corpus file:
+
+1. `fmp4w <in> <out>` (`examples/fmp4w.rs`) parses the file with `isobmff::parse_movie`, takes the first track whose only sample entry is `av01`, and writes it again with `MovieWriter`: the same sample bytes, decode times, durations and sync samples, the source `mvhd`, `tkhd`, `mdhd`, `hdlr` and edit list, the entry's `av1C`, first `nclx` `colr` (2/2/2 when there is none), `pasp`, `mdcv`, `clli`, `amve` and `clap`, a fragment at each sync sample. Files it does not represent exit with status 10 and a reason and are counted: `no-av01-track`, `unparsable`, `cto` (composition offsets), `negative-dts`, `first-not-sync`, `headers`, `spec`, `fragment` and a few others for a damaged file.
+2. (a) `ffprobe-tracks.sh` reads the source and the rewrap: the `s` and `at` lines of the track must be equal, except the byte position. (b) ffprobe exits 0 with nothing on stderr for every rewrap.
+3. (c) `ffmpeg -map 0:i:<track id> -f md5` decodes the source and the rewrap to the same hash. A source that ffmpeg cannot decode is counted and not compared; a rewrap that it cannot decode is a failure.
+4. (d) The rewraps go through gate 5: `isobmff-oracle mp4` against `ffprobe-tracks.sh` with `mp4cmp.awk`.
+
+**Gate 8** (`fmp4.diff` must be empty): `fmp4w` exits 0 or 10 on every file; (a), (b), (c) and (d) above; coverage: at least `FMP4_MIN_EQUAL` (default 3) files decoded and equal, so a decoder that does not work fails the gate. `summary.md` gives the ffprobe version and the counts: files, skipped (with the reasons), rewrapped, not decodable, equal.
+
 ## Corpus statistics
 
 `oracle stats <in-dir> <out.tsv>` writes one line per file: name, boxes, max depth, items,

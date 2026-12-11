@@ -259,6 +259,25 @@ RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
 FROM scratch AS rewrap-report
 COPY --from=rewrap /report /
 
+# Fragmented MP4 writer oracle (tests/parity/fmp4.sh): the av01 tracks of the corpus are rewritten
+# with isobmff::MovieWriter (examples/fmp4w.rs); ffprobe and ffmpeg (from parity-tools) must read
+# the same packets and decode the same frames from the source and the rewrap, and the rewraps go
+# through gate 5. Same layout as the rewrap stage: the stage never fails on a diff, the report
+# (summary.md, fmp4.diff, status) is the build output (target fmp4-report), and the workflow fails
+# on `status`.
+FROM parity-src AS fmp4
+COPY --from=data /data.list /data.list
+RUN --mount=type=cache,id=isobmff-rs-target-parity,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --example fmp4w --example oracle \
+    && cp target/release/examples/fmp4w /usr/local/bin/fmp4w \
+    && cp target/release/examples/oracle /usr/local/bin/isobmff-oracle
+RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+    mkdir -p /report && { sh tests/parity/fmp4.sh /report; echo $? > /report/status; }
+
+FROM scratch AS fmp4-report
+COPY --from=fmp4 /report /
+
 # The x86_64 reference trees as a build output (job parity-ref uploads them for parity-arm64).
 FROM scratch AS x86-ref-out
 COPY --from=x86-ref /ref /
