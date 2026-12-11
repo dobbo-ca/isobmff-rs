@@ -287,7 +287,9 @@ rounded half up as for video (the first `tfdt` included).
   (0 without samples): `seg` 0 stays 0; `seg` above 0 with `sum * mts <= (seg - 1) * ts` (the
   media ends at least one movie tick before the edit) is `Unsupported("edit list")`; else
   `segment_duration` is `seg + d` (past `u64` is `Unsupported("timing")`). The `tkhd` duration is
-  the sum of the written edits, so the movie lasts as long as the longest track.
+  the sum over the written edits of their `segment_duration`; an edit with `segment_duration` 0
+  counts the media from its `media_time` to the end of the media, in the `mvhd` timescale,
+  rounded up. The movie lasts as long as the longest track.
 
 It accepts only what has been checked to play:
 

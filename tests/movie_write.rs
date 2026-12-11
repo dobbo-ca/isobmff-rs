@@ -1668,6 +1668,9 @@ fn copied_track_kinds_refused() {
         |b: Vec<u8>, minf: &[Vec<u8>]| other_source(2, b"meta", mebx(), &[], minf, Some(b));
     unsupported(&in_trak(gm[0].clone(), &[]), "track box");
     unsupported(&in_trak(bx(b"dinf", &[]), &gm), "track box");
+    unsupported(&in_trak(bx(b"clip", &[]), &gm), "track box");
+    // A media header in `stbl`, beside a correct one in `minf`.
+    unsupported(&meta(mebx(), &[fbx(b"nmhd", 0, 0, &[])], &gm), "track box");
     let mut t = Trak::video(2, &[]);
     t.handler = *b"meta";
     t.timescale = 48000;
@@ -1681,6 +1684,49 @@ fn copied_track_kinds_refused() {
     t.minf_extra = gm.to_vec();
     t.mdia_extra = vec![udta_box(&[bx(b"name", b"m")])];
     unsupported(&mp4(&moov(&[t.build()], &[]), 64), "track box");
+}
+
+#[test]
+fn quicktime_layout_copied() {
+    let mut t = Trak::video(2, &[]);
+    t.handler = *b"meta";
+    t.timescale = 48000;
+    t.stbl = vec![
+        stsd_of(&[mebx_entry()]),
+        stts(&[(5, 1024), (1, 500)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+        roll_sgpd(),
+        sbgp_box(&[(4, 1), (2, 0)]),
+    ];
+    t.minf_extra = vec![gmhd_box(false), hdlr(b"alis"), bx(b"dinf", &[])];
+    t.trak_extra = vec![udta_box(&[bx(b"name", b"m")]), meta_box(1), uuid_box(2)];
+    let source = mp4(&moov(&[t.build()], &[]), 64);
+    copy_track(&source, 0).unwrap();
+}
+
+#[test]
+fn unknown_traf_box_refused() {
+    let mut t = Trak::video(1, &[stts(&[]), stsc(&[]), stsz(&[]), stco(&[])]);
+    t.handler = *b"meta";
+    t.stbl[0] = stsd_of(&[mebx_entry()]);
+    t.minf_extra = vec![gmhd_box(false)];
+    let m = moov(&[t.build()], &[bx(b"mvex", &trex(1, 1, 10, 4, 0))]);
+    let moof = moof(&[traf(&[tfhd(1, 0x2_0000, &[]), bx(b"free", &[0; 4])])]);
+    let source = cat(&[
+        &bx(b"ftyp", b"isom\0\0\0\0isom"),
+        &m,
+        &moof,
+        &bx(b"mdat", &[0; 8]),
+    ]);
+    let parents: Vec<_> = parse(&source).tracks[0]
+        .other_parents
+        .iter()
+        .map(|p| p.0)
+        .collect();
+    assert!(parents.contains(b"traf"));
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("track box")));
 }
 
 #[test]
@@ -2010,6 +2056,30 @@ fn tref_names_dropped_track() {
     let source = tref_source([&video[..], &[], &[]]);
     assert_eq!(tref_copy(&source, &[1]), Err(Error::Malformed("tref id")));
     assert!(tref_copy(&source, &[1, 2]).is_ok());
+}
+
+#[test]
+fn tref_long_list() {
+    let long = |first: u32| {
+        let mut ids = vec![first];
+        ids.resize(5000, 1);
+        let tref = tref_box(&[(b"cdsc", words(&ids))]);
+        tref_source([&tref[..], &[], &[]])
+    };
+    // An unknown id first in a long list is refused, by the read (9) and by the writer (2 is a
+    // track of the source that is not written).
+    assert_eq!(tref_copy(&long(9), &[]), Err(Error::Unsupported("tref id")));
+    assert_eq!(tref_copy(&long(2), &[]), Err(Error::Malformed("tref id")));
+    assert!(tref_copy(&long(1), &[]).is_ok());
+    // A cancelled flag stops the read.
+    let source = long(1);
+    let sm = parse(&source);
+    let d = Limits::default();
+    let c = AtomicBool::new(true);
+    assert_eq!(
+        RawHead::read(&sm, Cursor::new(&source[..]), &d, &c),
+        Err(Error::Cancelled)
+    );
 }
 
 #[test]
