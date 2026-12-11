@@ -1470,6 +1470,16 @@ fn copied_track_malformed_sbgp() {
 }
 
 #[test]
+fn copied_track_timescale_0() {
+    for edts in [None, Some(edts_v0(&[(100, -1), (120, 0)]))] {
+        let mut f = audio_source(2, b"soun", stsd_of(&[mp4a()]), &[], edts);
+        let at = find(&f, b"mdhd") + 20;
+        f[at..at + 4].fill(0);
+        assert_eq!(copy_track(&f, 0), Err(Error::Unsupported("timing")));
+    }
+}
+
+#[test]
 fn audio_writer_errors() {
     let s = src(1000, 600);
     let audio = [copy_track(&aac(), 0).unwrap()];

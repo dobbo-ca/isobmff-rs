@@ -254,8 +254,9 @@ impl CopiedTrack {
     /// its `traf` boxes; `"fragment sample groups"` for an `sgpd` or `sbgp` in a `traf`;
     /// `"group index"` for an `sbgp` `group_description_index` above 0xFFFF; `"edit list"` for
     /// a source edit list other than none, one edit or an empty edit and one edit, all of rate 1
-    /// with a last `media_time` of 0 or more; `"timing"` for an `mvhd` timescale of 0 (with or
-    /// without an edit list), a lead past `u64` or a first decode time below 0.
+    /// with a last `media_time` of 0 or more; `"timing"` for an `mdhd` timescale of 0, an `mvhd`
+    /// timescale of 0 (with or without an edit list), a lead past `u64` or a first decode time
+    /// below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
     /// `"mp4a"` for an entry that is not one whole box, `"sbgp"` for an `sbgp` that is not one
     /// whole box of version 0 or 1 whose runs fit or that covers more samples than the track
@@ -294,6 +295,9 @@ impl CopiedTrack {
         };
         if entry.kind.0 != *b"mp4a" {
             return Err(Error::Unsupported("sample entry"));
+        }
+        if track.timescale == 0 {
+            return Err(TIMING);
         }
         let entry = read_extent(&mut r, &budget, entry.range)?;
         check_mp4a(&entry)?;
