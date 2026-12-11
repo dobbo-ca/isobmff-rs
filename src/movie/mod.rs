@@ -560,12 +560,7 @@ struct Other {
 
 impl Other {
     /// Keeps `h`, a child of a box of type `parent`.
-    fn keep(
-        &mut self,
-        budget: &Budget<'_>,
-        parent: &[u8; 4],
-        h: &BoxHeader,
-    ) -> Result<(), Error> {
+    fn keep(&mut self, budget: &Budget<'_>, parent: &[u8; 4], h: &BoxHeader) -> Result<(), Error> {
         keep(budget, &mut self.boxes, h)?;
         push(budget, &mut self.parents, FourCc(*parent))
     }
