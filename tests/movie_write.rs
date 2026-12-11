@@ -2071,7 +2071,7 @@ fn tref_long_list() {
     assert_eq!(tref_copy(&long(9), &[]), Err(Error::Unsupported("tref id")));
     assert_eq!(tref_copy(&long(2), &[]), Err(Error::Malformed("tref id")));
     assert!(tref_copy(&long(1), &[]).is_ok());
-    // A cancelled flag stops the read.
+    // A flag cancelled before the call stops the read (at its first check, not in the id loop).
     let source = long(1);
     let sm = parse(&source);
     let d = Limits::default();
