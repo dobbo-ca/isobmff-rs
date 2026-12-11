@@ -123,7 +123,7 @@ moov
   trak   per copied audio track, in MovieSpec::audio order:
          tkhd (source payload; duration), edts/elst (the offset edit) when the source has an edit,
          mdia: mdhd (source payload; duration = sum of the sample durations), hdlr (copied),
-               minf: smhd (version 0, balance 0), dinf as above,
+               minf: smhd (version 0, the source balance), dinf as above,
                      stbl: stsd (1 entry: the source mp4a entry, copied), stts, stsc, stsz, stco
                            (all empty), then the source sgpd boxes of stbl (copied, in order)
          (raw) the trak-level boxes of the source track with this track id
@@ -264,10 +264,12 @@ them every box that `Track::other_boxes` lists for the track must be one of thes
 `smhd` for audio), `dinf` and `hdlr` (the data handler) in `minf`; `sgpd` and `sbgp` in `stbl`;
 `udta`, `meta`, `uuid` and `tref` in `trak`. Any other box, a listed box in another parent, more
 than one media header, or none in a `meta` or `tmcd` track is `Unsupported("track box")`: the copy
-writes each box in its own place and would otherwise move it or drop it. That includes the padding
-boxes `free`, `skip` and `wide` inside a track. The media header of a
-`meta` or `tmcd` track is copied as a whole box, byte for byte; an audio track gets a new `smhd`
-(a source balance other than 0 is lost).
+writes each box in its own place and would otherwise move it or drop it. The padding boxes `free`,
+`skip` and `wide` hold nothing (ISO/IEC 14496-12 8.1.2; `wide` is QuickTime's): the copy accepts
+them at any level of the track and does not write them, as at the top level and in `moov`. The
+media header of a `meta` or `tmcd` track is copied as a whole box, byte for byte; an audio track
+gets a new `smhd` with the balance of the source's, or 0 without one (an `smhd` that is not 16
+bytes is `Malformed("smhd")`).
 An `mdhd` timescale of 0 is `Unsupported("timing")` for every kind.
 
 The copied tracks are written in the order of `MovieSpec::audio`, after the video track, in
@@ -320,7 +322,7 @@ other rejected boxes would be dropped silently by the copy; they are rejected in
 copy carries them.
 
 The writer copies the entry, `hdlr`, `sgpd` and, for `meta` and `tmcd`, the media header byte for
-byte, rebuilds `smhd` (audio) and `dinf`, writes `tkhd`, `mdhd` with new durations and the edit.
+byte, rebuilds `smhd` (audio, with its balance) and `dinf`, writes `tkhd`, `mdhd` with new durations and the edit.
 A `meta` or `tmcd` track has no `smhd`; the `hdlr` and `dinf` of its `minf` are not copied
 (`dinf` is rebuilt). A copied sample takes any flags
 (`WriteSample::copy` gives the source's fragment flags; for a sample of `moov`, 0 when it is sync
@@ -493,7 +495,7 @@ header and entry bytes, no `smhd`), the order of the copied tracks in `moov`, `m
 short, rounded up, with an empty edit, `seg` 0, no samples), an `mdhd` timescale of 0, `tref`
 placed before `mdia`, a `tref` id of 0, every `tref` error and a `tref` that names a track the
 caller dropped. The `tapt` tests: unscaled byte for byte, scaled 1920x1080 to 1280x720 and to 960x540 (the vectors above),
-every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The audio track tests: the edit length rule for audio (shorter, rounded up, one tick too long, `seg` 0), every box of the list in its own parent, `udta`, `smhd` and `sgpd` in a wrong one, two media headers, one of another kind and a box not in the list. The unit tests also pin the edit rule, a lead that is not a whole number of track
+every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The audio track tests: the edit length rule for audio (shorter, rounded up, one tick too long, `seg` 0), every box of the list in its own parent, `udta`, `smhd` and `sgpd` in a wrong one, two media headers, one of another kind, a box not in the list, padding at every level and the `smhd` balance. The unit tests also pin the edit rule, a lead that is not a whole number of track
 ticks rounded half up included. `tests/alloc.rs` checks that 1000
 fragments cost no more heap than 10 beyond their `sidx` entries. The CI oracle rewraps the `av01`
 tracks of the corpus, with their `soun` tracks when all of them can be copied, and compares them

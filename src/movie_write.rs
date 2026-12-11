@@ -227,8 +227,11 @@ pub struct CopiedTrack {
     tkhd: Vec<u8>,
     mdhd: Vec<u8>,
     hdlr: Vec<u8>,
-    /// The `minf` media header of a `meta` or `tmcd` track; `None` for audio (`smhd` is written).
+    /// The `minf` media header of a `meta` or `tmcd` track; `None` for audio (an `smhd` with
+    /// `balance` is written).
     mhd: Option<Vec<u8>>,
+    /// The `smhd` balance of an audio track (8.8 fixed point, 0 without an `smhd`).
+    balance: [u8; 2],
     entry: Vec<u8>,
     sgpd: Vec<u8>,
     groups: Vec<Group>,
@@ -252,7 +255,8 @@ impl CopiedTrack {
     ///
     /// A track may hold only these boxes besides the ones it is rebuilt from: exactly one of
     /// `gmhd`, `nmhd` and `sthd` in a `meta` or `tmcd` track, at most one `smhd` in an audio
-    /// track, and `dinf`, `hdlr`, `sgpd`, `sbgp`, `udta`, `meta`, `uuid` and `tref`. `gmhd` is not
+    /// track (its balance is copied), and `dinf`, `hdlr`, `sgpd`, `sbgp`, `udta`, `meta`, `uuid` and
+    /// `tref`; the padding boxes `free`, `skip` and `wide` are dropped anywhere. `gmhd` is not
     /// an ISO/IEC 14496-12 media header; it is copied as QuickTime writes it.
     ///
     /// # Errors
@@ -321,13 +325,15 @@ impl CopiedTrack {
         }
         const BOX: Error = Error::Unsupported("track box");
         // Each box only where the copy writes it: the media header, `dinf` and the data handler
-        // in `minf`, the sample groups in `stbl`, the raw boxes and `tref` in `trak`.
+        // in `minf`, the sample groups in `stbl`, the raw boxes and `tref` in `trak`. The padding
+        // boxes hold nothing (ISO/IEC 14496-12 8.1.2; `wide` is QuickTime's) and are not written.
         if track.other_parents.len() != track.other_boxes.len() {
             return Err(BOX);
         }
         let mut header = None;
         for ((kind, e), parent) in track.other_boxes.iter().zip(&track.other_parents) {
             match (&kind.0, &parent.0) {
+                (b"free" | b"skip" | b"wide", _) => {}
                 (b"smhd", b"minf") if audio => {
                     if header.replace(*e).is_some() {
                         return Err(BOX);
@@ -351,9 +357,16 @@ impl CopiedTrack {
         if audio {
             check_mp4a(&entry)?;
         }
+        let mut balance = [0; 2];
         let mhd = match header {
-            Some(e) if !audio => Some(read_extent(&mut r, &budget, e)?),
-            _ => None,
+            Some(e) if audio => {
+                let b = read_extent(&mut r, &budget, e)?;
+                balance = smhd_balance(&b)?;
+                budget.release(b.len());
+                None
+            }
+            Some(e) => Some(read_extent(&mut r, &budget, e)?),
+            None => None,
         };
         let tkhd = read_extent(&mut r, &budget, track.tkhd)?;
         time_box(b"tkhd", "tkhd", &tkhd, 8, 60)?;
@@ -401,6 +414,7 @@ impl CopiedTrack {
             mdhd,
             hdlr,
             mhd,
+            balance,
             entry,
             sgpd,
             groups,
@@ -473,6 +487,15 @@ fn read_extent<R: Read + Seek>(
 ) -> Result<Vec<u8>, Error> {
     let len = usize::try_from(e.length).map_err(|_| Error::LimitExceeded(Limit::Alloc))?;
     read_vec(r, budget, e.offset, len)
+}
+
+/// The balance of the whole `smhd` box `b` (ISO/IEC 14496-12 12.2.2).
+fn smhd_balance(b: &[u8]) -> Result<[u8; 2], Error> {
+    check_box(b"smhd", b, "smhd")?;
+    match b.get(12..) {
+        Some(&[hi, lo, _, _]) => Ok([hi, lo]),
+        _ => Err(Error::Malformed("smhd")),
+    }
 }
 
 /// An `mp4a` entry the copy carries: one whole box, version 0 (the `AudioSampleEntry` version
@@ -1982,9 +2005,10 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         if let Some(b) = &t.mhd {
             o.bytes(b);
         } else {
-            // `smhd` (ISO/IEC 14496-12 12.2.2): balance 0, reserved.
+            // `smhd` (ISO/IEC 14496-12 12.2.2): balance, reserved.
             let at = o.full(b"smhd", 0);
-            o.u32(0);
+            o.bytes(&t.balance);
+            o.u16(0);
             o.close(at)?;
         }
         dinf(o)?;

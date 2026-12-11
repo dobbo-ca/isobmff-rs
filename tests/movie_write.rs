@@ -1707,26 +1707,34 @@ fn quicktime_layout_copied() {
 }
 
 #[test]
-fn unknown_traf_box_refused() {
+fn unknown_traf_box() {
     let mut t = Trak::video(1, &[stts(&[]), stsc(&[]), stsz(&[]), stco(&[])]);
     t.handler = *b"meta";
     t.stbl[0] = stsd_of(&[mebx_entry()]);
     t.minf_extra = vec![gmhd_box(false)];
     let m = moov(&[t.build()], &[bx(b"mvex", &trex(1, 1, 10, 4, 0))]);
-    let moof = moof(&[traf(&[tfhd(1, 0x2_0000, &[]), bx(b"free", &[0; 4])])]);
-    let source = cat(&[
-        &bx(b"ftyp", b"isom\0\0\0\0isom"),
-        &m,
-        &moof,
-        &bx(b"mdat", &[0; 8]),
-    ]);
-    let parents: Vec<_> = parse(&source).tracks[0]
+    let source = |kind| {
+        let moof = moof(&[traf(&[tfhd(1, 0x2_0000, &[]), bx(kind, &[0; 4])])]);
+        cat(&[
+            &bx(b"ftyp", b"isom\0\0\0\0isom"),
+            &m,
+            &moof,
+            &bx(b"mdat", &[0; 8]),
+        ])
+    };
+    let unknown = source(b"abcd");
+    let parents: Vec<_> = parse(&unknown).tracks[0]
         .other_parents
         .iter()
         .map(|p| p.0)
         .collect();
     assert!(parents.contains(b"traf"));
-    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("track box")));
+    assert_eq!(
+        copy_track(&unknown, 0),
+        Err(Error::Unsupported("track box"))
+    );
+    // Padding is dropped.
+    assert!(copy_track(&source(b"free"), 0).is_ok());
 }
 
 #[test]
@@ -1997,8 +2005,26 @@ fn audio_track_boxes() {
         copy([none(), vec![gmhd_box(false)], none(), none()]),
         refused
     );
+    // The padding boxes hold nothing: dropped at every level.
+    let padding = || vec![bx(b"free", &[0; 8]), bx(b"skip", &[]), bx(b"wide", &[])];
+    let padded = [padding(), padding(), padding(), padding()];
+    assert_eq!(copy(padded), Ok(()));
     let elng = fbx(b"elng", 0, 0, b"en\0");
     assert_eq!(copy([none(), none(), vec![elng], none()]), refused);
+}
+
+#[test]
+fn audio_balance_copied() {
+    let source = |smhd| {
+        let runs = [(2, 1024)];
+        timed_track(b"soun", mp4a(), vec![smhd], [600, 48000], &runs, &[])
+    };
+    // Half left: -0.5 in 8.8.
+    let smhd = fbx(b"smhd", 0, 0, &[0xFF, 0x80, 0, 0]);
+    let (f, _) = timed_copy(&source(smhd.clone()));
+    assert!(f.windows(16).any(|w| w == smhd));
+    let short = source(fbx(b"smhd", 0, 0, &[0; 2]));
+    assert_eq!(copy_track(&short, 0), Err(Error::Malformed("smhd")));
 }
 
 #[test]

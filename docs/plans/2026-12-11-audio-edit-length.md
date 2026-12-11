@@ -15,7 +15,8 @@ another place (`elng` or `udta` under `mdia`), was dropped with no error.
    stays 0). Media that ends at least one movie tick before the edit is `Unsupported("edit list")`.
    `docs/fmp4-writer.md`, Copied tracks.
 2. The box list with parents holds for audio, with `smhd` as the media header (at most one; the
-   copy writes its own). Anything else is `Unsupported("track box")`.
+   copy writes its own, with the source balance). The padding boxes `free`, `skip` and `wide` are
+   dropped at any level. Anything else is `Unsupported("track box")`.
 
 Cost: `CopiedTrack::read` walks the sample table of an audio track once (it read one sample).
 
@@ -23,7 +24,7 @@ Cost: `CopiedTrack::read` walks the sample table of an audio track once (it read
 
 - `audio_edit_keeps_length`: media of 1950.5 movie ticks under an edit of 1920, 1951 (rounded up),
   1952 (refused) and 0.
-- `audio_track_boxes`: every listed box in place; each kind of refusal.
+- `audio_track_boxes`: every listed box in place; each kind of refusal; padding. `audio_balance_copied`.
 - `aac_round_trip`: an empty edit plus an edit.
 - Parity gate 8e: a source with AAC priming made by ffmpeg, next to the corpus mixes. `-copyts`,
   because ffmpeg starts a fragmented file at its priming and moves every time by it.
