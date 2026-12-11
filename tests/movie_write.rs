@@ -1719,6 +1719,148 @@ fn copied_tracks_keep_order() {
     }
 }
 
+/// One `tmcd` (or `mebx`) track of id 2 and timescale `ts` under an `mvhd` timescale `mvhd_ts`:
+/// one 1-byte sample per tick count in the `stts` `runs`, and an `edts` of `edits` when not empty.
+fn timed_source(
+    tmcd: bool,
+    mvhd_ts: u32,
+    ts: u32,
+    runs: &[(u32, u32)],
+    edits: &[(u32, i32)],
+) -> Vec<u8> {
+    let n: u32 = runs.iter().map(|r| r.0).sum();
+    let (handler, entry, gmhd) = if tmcd {
+        (b"tmcd", tmcd_entry(), gmhd_box(true))
+    } else {
+        (b"meta", mebx_entry(), gmhd_box(false))
+    };
+    let chunks: &[u32] = if n > 0 { &[MDAT0] } else { &[] };
+    let mut t = Trak::video(2, &[]);
+    t.handler = *handler;
+    t.timescale = ts;
+    t.stbl = vec![
+        stsd_of(&[entry]),
+        stts(runs),
+        stsc(&[(1, n, 1)]),
+        stsz(&vec![1; n as usize]),
+        stco(chunks),
+    ];
+    t.minf_extra.push(gmhd);
+    if !edits.is_empty() {
+        t.trak_extra.push(edts_v0(edits));
+    }
+    let moov = bx(b"moov", &cat(&[&mvhd(mvhd_ts, 5000), &t.build()]));
+    mp4(&moov, 64)
+}
+
+/// `source` (a track of id 2, `mvhd` timescale 600) copied next to one video sample of 20
+/// ticks, all its samples in the one fragment: the file and its movie.
+fn timed_copy(source: &[u8]) -> (Vec<u8>, Movie) {
+    let ss = samples(&parse(source), source);
+    let copy = [copy_track(source, 0).unwrap()];
+    let s = src(600, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &copy;
+    let c = AtomicBool::new(false);
+    let mut w = MovieWriter::new(Vec::new(), &sp, &Limits::default(), &c).unwrap();
+    w.push(1, ws(20, KEY), &[1]).unwrap();
+    push_audio(&mut w, source, &ss);
+    let (head, body) = w.finish().unwrap();
+    let f = cat(&[&head, &body]);
+    let m = parse(&f);
+    (f, m)
+}
+
+/// The `tkhd` duration (version 0) of the `trak` at `index` in `moov`.
+fn tkhd_duration(f: &[u8], index: usize) -> u32 {
+    let moov = top(f).into_iter().find(|b| b.0 == *b"moov").unwrap();
+    let traks: Vec<_> = kids_of(f, moov)
+        .into_iter()
+        .filter(|b| b.0 == *b"trak")
+        .collect();
+    u32_at(f, kids_of(f, traks[index])[0].1 + 28)
+}
+
+#[test]
+fn tmcd_edit_shorter_than_media() {
+    let source = timed_source(true, 600, 600, &[(1, 6000)], &[(3000, 0)]);
+    let (f, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(3000, 0)]);
+    assert_eq!(tkhd_duration(&f, 1), 3000);
+    assert_eq!(m.duration, 3000);
+}
+
+#[test]
+fn mebx_edit_equal_to_media() {
+    let source = timed_source(false, 600, 600, &[(2, 600)], &[(1200, 0)]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(1200, 0)]);
+}
+
+#[test]
+fn tmcd_one_tick_under_long_edit() {
+    let source = timed_source(true, 600, 30000, &[(1, 1)], &[(6000, 0)]);
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
+}
+
+#[test]
+fn mebx_2s_under_10s() {
+    let source = timed_source(false, 600, 600, &[(2, 600)], &[(6000, 0)]);
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
+}
+
+#[test]
+fn edit_rounded_up_accepted() {
+    // 1001 ticks at 1000 are 600.6 ticks at 600: an edit of 601 is the media rounded up.
+    let source = timed_source(true, 600, 1000, &[(1, 1001)], &[(601, 0)]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(601, 0)]);
+}
+
+#[test]
+fn empty_edit_added() {
+    let source = timed_source(true, 600, 600, &[(2, 600)], &[(100, -1), (1200, 0)]);
+    let (f, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(1300, 0)]);
+    assert_eq!(tkhd_duration(&f, 1), 1300);
+    assert_eq!(m.duration, 1300);
+    // The lead of 100 ticks is in the decode times.
+    let c = AtomicBool::new(false);
+    let first = m.tracks[1]
+        .samples(Cursor::new(&f[..]), &Limits::default(), &c)
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.dts, 100);
+}
+
+#[test]
+fn seg_0_stays_0() {
+    let source = timed_source(true, 600, 600, &[(2, 600)], &[(0, 0)]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(0, 0)]);
+}
+
+#[test]
+fn audio_edit_unchanged() {
+    let (f, _) = aac_copy(&aac());
+    assert_eq!(parse(&f).tracks[1].edits, [edit(0, 0)]);
+}
+
+#[test]
+fn empty_track_copied() {
+    let source = timed_source(true, 600, 600, &[], &[]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].sample_count, 0);
+    assert!(m.tracks[1].edits.is_empty());
+}
+
+#[test]
+fn empty_track_under_edit() {
+    let source = timed_source(true, 600, 600, &[], &[(600, 0)]);
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
+}
+
 #[test]
 fn audio_writer_errors() {
     let s = src(1000, 600);

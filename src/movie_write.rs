@@ -247,9 +247,13 @@ impl CopiedTrack {
     /// `sgpd` and `sbgp` boxes of `stbl` and the first sample. Limits: `max_alloc` (every copy;
     /// the first-sample walk has its own), cancel.
     ///
-    /// The copy's edit list is at most one offset edit: `segment_duration` 0 (to the end of the
-    /// media), rate 1, the source `media_time`. A source empty edit is not copied: its
-    /// duration, in the track timescale rounded half up, is added to every decode time instead.
+    /// The copy's edit list is at most one offset edit: rate 1, the source `media_time`. A source
+    /// empty edit is not copied: its duration, in the track timescale rounded half up, is added
+    /// to every decode time instead. For audio `segment_duration` is 0 (to the end of the
+    /// media). For a `meta` or `tmcd` track it keeps the source length: `segment_duration` is
+    /// the source edit's plus the source empty edit's (0 stays 0), and a source edit that is
+    /// longer than its media (the media ends at least one `mvhd` tick before the edit) is
+    /// `"edit list"`.
     ///
     /// A `meta` or `tmcd` track may hold only these boxes besides the ones it is rebuilt from:
     /// exactly one of `gmhd`, `nmhd` and `sthd`, and `dinf`, `hdlr`, `sgpd`, `sbgp`, `udta`,
@@ -271,9 +275,10 @@ impl CopiedTrack {
     /// its `traf` boxes; `"fragment sample groups"` for an `sgpd` or `sbgp` in a `traf`;
     /// `"group index"` for an `sbgp` `group_description_index` above 0xFFFF; `"edit list"` for
     /// a source edit list other than none, one edit or an empty edit and one edit, all of rate 1
-    /// with a last `media_time` of 0 or more; `"timing"` for an `mdhd` timescale of 0, an `mvhd`
-    /// timescale of 0 (with or without an edit list), a lead past `u64` or a first decode time
-    /// below 0.
+    /// with a last `media_time` of 0 or more (and for a `meta` or `tmcd` track, an edit longer
+    /// than its media); `"timing"` for an `mdhd` timescale of 0, an `mvhd` timescale of 0 (with
+    /// or without an edit list), a lead past `u64`, a `segment_duration` that does not fit, a
+    /// decode end past `u64` or a first decode time below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
     /// `"mp4a"` for an entry that is not one whole box, `"sbgp"` for an `sbgp` that is not one
     /// whole box of version 0 or 1 whose runs fit or that covers more samples than the track
@@ -375,10 +380,25 @@ impl CopiedTrack {
                 _ => {}
             }
         }
-        let (edit, lead) = audio_edit(&track.edits, track.timescale, movie.timescale)?;
-        let start = match track.samples(&mut r, limits, cancel).next() {
-            Some(s) => u64::try_from(s?.dts).map_err(|_| TIMING)?,
-            None => 0,
+        let (edit, lead, start) = if audio {
+            let (edit, lead) = track_edit(&track.edits, track.timescale, movie.timescale, None)?;
+            let start = match track.samples(&mut r, limits, cancel).next() {
+                Some(s) => u64::try_from(s?.dts).map_err(|_| TIMING)?,
+                None => 0,
+            };
+            (edit, lead, start)
+        } else {
+            let mut start = None;
+            let mut end = 0u64;
+            for s in track.samples(&mut r, limits, cancel) {
+                let s = s?;
+                let dts = u64::try_from(s.dts).map_err(|_| TIMING)?;
+                end = dts.checked_add(u64::from(s.duration)).ok_or(TIMING)?;
+                start = start.or(Some(dts));
+            }
+            let ts = track.timescale;
+            let (edit, lead) = track_edit(&track.edits, ts, movie.timescale, Some(end))?;
+            (edit, lead, start.unwrap_or(0))
         };
         let start = start.checked_add(lead).ok_or(TIMING)?;
         Ok(Self {
@@ -396,13 +416,25 @@ impl CopiedTrack {
     }
 }
 
-/// The audio edit of a copy and the lead added to its decode times, from the source edit list in
-/// the `mvhd` timescale `mvhd_ts`: an audio track carries at most one offset edit
-/// (`segment_duration` 0, rate 1, the source `media_time`) and no empty edit; a source empty edit
-/// of `d` becomes a lead of `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)` ticks of the track timescale
-/// `ts` (`d * ts / mvhd_ts` rounded half up, as [`copy_edits`] does for video). The end of the
-/// source edit is not kept: the offset edit runs to the end of the media.
-fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(Option<Edit>, u64), Error> {
+/// The edit of a copied track and the lead added to its decode times, from the source edit list
+/// in the `mvhd` timescale `mvhd_ts`: a copy carries at most one offset edit (rate 1, the source
+/// `media_time`) and no empty edit; a source empty edit of `d` becomes a lead of
+/// `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)` ticks of the track timescale `ts` (`d * ts /
+/// mvhd_ts` rounded half up, as [`copy_edits`] does for video).
+///
+/// - `end` `None`: the end of the source edit is not kept; `segment_duration` is 0 and the edit
+///   runs to the end of the media.
+/// - `end` `Some(end)`, the decode end of the last sample in `ts` ticks (0 without samples): the
+///   edit keeps the source length. A source `segment_duration` `seg` of 0 stays 0; else the
+///   media from `media_time` to `end` must reach past `seg - 1` ticks of `mvhd_ts`, or the
+///   edit is `Unsupported("edit list")`, and `segment_duration` is `seg` plus the source empty
+///   edit.
+fn track_edit(
+    source: &[Edit],
+    ts: u32,
+    mvhd_ts: u32,
+    end: Option<u64>,
+) -> Result<(Option<Edit>, u64), Error> {
     const SHAPE: Error = Error::Unsupported("edit list");
     if mvhd_ts == 0 {
         return Err(TIMING);
@@ -421,8 +453,25 @@ fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(Option<Edit>, u
     if lead > 0 && last.media_time > 0 {
         return Err(EMPTY_WITH_MEDIA_TIME);
     }
+    let segment_duration = match end {
+        Some(end) if last.segment_duration > 0 => {
+            let seg = last.segment_duration;
+            let media_time = u64::try_from(last.media_time).map_err(|_| SHAPE)?;
+            let covered = u128::from(end.saturating_sub(media_time))
+                .checked_mul(u128::from(mvhd_ts))
+                .ok_or(TIMING)?;
+            let needed = u128::from(seg.saturating_sub(1))
+                .checked_mul(u128::from(ts))
+                .ok_or(TIMING)?;
+            if covered <= needed {
+                return Err(SHAPE);
+            }
+            seg.checked_add(empty).ok_or(TIMING)?
+        }
+        _ => 0,
+    };
     let edit = Edit {
-        segment_duration: 0,
+        segment_duration,
         ..*last
     };
     Ok((Some(edit), lead))
@@ -2070,6 +2119,10 @@ mod tests {
             track_duration(&[edit(0, 0)], 0, u64::MAX, 1, 2),
             Err(TIMING)
         );
+    }
+
+    fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(Option<Edit>, u64), Error> {
+        track_edit(source, ts, mvhd_ts, None)
     }
 
     #[test]
