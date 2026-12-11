@@ -50,8 +50,11 @@ fn boxed(kind: &[u8; 4], payload: &[u8]) -> Result<Vec<u8>, String> {
     Ok([&size.to_be_bytes()[..], &kind[..], payload].concat())
 }
 
+/// A box: its type and its whole bytes.
+type BoxRef<'a> = ([u8; 4], &'a [u8]);
+
 /// The boxes of `data`, (type, whole box); 32-bit sizes only.
-fn boxes(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, String> {
+fn boxes(data: &[u8]) -> Result<Vec<BoxRef<'_>>, String> {
     let mut out = Vec::new();
     let mut rest = data;
     while !rest.is_empty() {
