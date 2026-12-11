@@ -1989,8 +1989,14 @@ fn audio_track_boxes() {
     assert_eq!(copy([none(), none(), none(), vec![smhd()]]), refused);
     assert_eq!(copy([none(), none(), none(), vec![roll_sgpd()]]), refused);
     // Two media headers, the one of another kind of track, a box that is not listed.
-    assert_eq!(copy([none(), vec![smhd(), smhd()], none(), none()]), refused);
-    assert_eq!(copy([none(), vec![gmhd_box(false)], none(), none()]), refused);
+    assert_eq!(
+        copy([none(), vec![smhd(), smhd()], none(), none()]),
+        refused
+    );
+    assert_eq!(
+        copy([none(), vec![gmhd_box(false)], none(), none()]),
+        refused
+    );
     let elng = fbx(b"elng", 0, 0, b"en\0");
     assert_eq!(copy([none(), none(), vec![elng], none()]), refused);
 }
