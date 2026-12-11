@@ -2127,7 +2127,10 @@ mod tests {
         for b in [&longer[..], &mp4a[..7], &mp4a[..11]] {
             assert_eq!(check_box(b"mp4a", b, "mp4a"), Err(Error::Malformed("mp4a")));
         }
-        assert_eq!(check_box(b"smhd", &mp4a, "mp4a"), Err(Error::Malformed("mp4a")));
+        assert_eq!(
+            check_box(b"smhd", &mp4a, "mp4a"),
+            Err(Error::Malformed("mp4a"))
+        );
         // `smhd`: 16 bytes exactly.
         let smhd = [&[0, 0, 0, 16][..], b"smhd", &[0; 4], &[1, 2, 0, 0]].concat();
         assert_eq!(smhd_balance(&smhd), Ok([1, 2]));
