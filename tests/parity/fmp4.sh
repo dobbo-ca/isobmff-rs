@@ -110,11 +110,29 @@ rawcheck() {
   diff $W/raw/a.tags $W/raw/b.tags
 }
 
+# aacsrc: an av01 and AAC file with priming made by ffmpeg (testsrc2, sine; its AAC encoder writes an
+# edit with media_time 1024), for gate 8e. Prints "aac__priming.mp4<TAB>path".
+aacsrc() {
+  mkdir -p $W/aac
+  ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x180:r=25:d=2 -f lavfi -i sine=r=48000:d=2 \
+    -c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p -c:a aac $W/aac/src.mp4 2>> $W/aac/log &&
+    printf 'aac__priming.mp4\t%s\n' $W/aac/src.mp4
+}
+
+# audiomd5 <file> [blank]: every audio packet with its times, size and hash. -copyts: ffmpeg starts a
+# fragmented file at its AAC priming and would move every time by it. Without the side data (only a
+# flat file gets the skip samples). With <blank>, also without the duration of the last packet
+# (ffmpeg gives the whole frame in a fragmented file when the source has priming).
+audiomd5() {
+  ffmpeg -nostdin -v error -copyts -i "$1" -map 0:a -c copy -f framemd5 - 2> /dev/null |
+    cut -d, -f1-6 |
+    if [ -n "${2:-}" ]; then sed -E '$s/^(([^,]*,){3})[^,]*/\1 -/'; else cat; fi
+}
+
 # tcsrc: the time code source of gates 8g and 8h: a 2 s av01 file made by ffmpeg (testsrc2), then
 # stream-copied into an MP4 with a time code (ffmpeg writes a `tmcd` track and the video `tref`). Not
-# a corpus file: ffprobe gave no timecode tag for the one made from the first mix. No audio: gate 8e
-# needs a source without AAC priming (ffmpeg moves the times of a fragmented file that has it). It is
-# listed under the name tc__timecode.mp4 (the rewrap's name). Prints "name<TAB>path".
+# a corpus file: ffprobe gave no timecode tag for the one made from the first mix. It is listed under
+# the name tc__timecode.mp4 (the rewrap's name). Prints "name<TAB>path".
 tcsrc() {
   mkdir -p $W/tc
   ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x180:r=25:d=2 \
@@ -163,8 +181,9 @@ full() {
   corpus > $W/files
   mixes > $W/mixed; cat $W/mixed >> $W/files
   rawsrc > $W/rawsrc; cat $W/rawsrc >> $W/files
+  aacsrc > $W/aacsrc; cat $W/aacsrc >> $W/files
   tcsrc > $W/tcsrc; cat $W/tcsrc >> $W/files
-  total=0 rewrapped=0 equal=0 skipped=0 undecodable=0 audio=0 dropped=0 noraw=0
+  total=0 rewrapped=0 equal=0 skipped=0 undecodable=0 audio=0 dropped=0 noraw=0 priming=0
   mixed=$(wc -l < $W/mixed); mixed=$((mixed + 0))
   MIN_AUDIO=${FMP4_MIN_AUDIO:-1}
   : > $W/d-fmp4w; : > $W/d-packets; : > $W/d-stderr; : > $W/d-decode; : > $W/d-diff; : > $W/d-gate5
@@ -196,15 +215,16 @@ full() {
     # (e) the same audio packets (times, sizes, hashes), when the rewrap carries audio.
     if [ -n "$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$W/out/$n" 2> /dev/null)" ]; then
       audio=$((audio + 1))
-      ffmpeg -nostdin -v error -i "$f" -map 0:a -c copy -f framemd5 - > $W/a.fmd5 2> /dev/null
-      ffmpeg -nostdin -v error -i "$W/out/$n" -map 0:a -c copy -f framemd5 - > $W/b.fmd5 2> /dev/null
+      blank=; case $n in aac__*) blank=1 priming=1 ;; esac
+      audiomd5 "$f" $blank > $W/a.fmd5
+      audiomd5 "$W/out/$n" $blank > $W/b.fmd5
       if [ ! -s $W/b.fmd5 ] || ! cmp -s $W/a.fmd5 $W/b.fmd5; then
         { echo "=== $n (audio)"; diff $W/a.fmd5 $W/b.fmd5 | head -n 40; } >> $W/d-audio
       fi
     elif grep -q '^audio not copied' $W/err; then
       # fmp4w refused the soun tracks (CopiedTrack::read); a mixed file must keep its audio.
       dropped=$((dropped + 1))
-      case $n in mix__*) echo "$n${tab}$(grep '^audio not copied' $W/err | head -n 1)" >> $W/d-audio ;; esac
+      case $n in mix__* | aac__*) echo "$n${tab}$(grep '^audio not copied' $W/err | head -n 1)" >> $W/d-audio ;; esac
     fi
     # (c) the same decoded frames.
     ffmpeg -nostdin -v error -i "$f" -map "0:i:$id" -f md5 - > $W/a.md5 2> /dev/null || {
@@ -257,6 +277,7 @@ full() {
   [ "$equal" -ge "$MIN" ] || echo "only $equal files compared and equal, want at least $MIN" > $W/d-cover
   [ "$audio" -ge "$MIN_AUDIO" ] ||
     echo "only $audio rewraps with audio compared, want at least $MIN_AUDIO" >> $W/d-cover
+  [ "$priming" = 1 ] || echo "no audio compare for the AAC source with priming" >> $W/d-cover
   {
     echo "## isobmff-rs fragmented MP4 writer: rewrap parity"; echo
     ffprobe -version | head -n 1; echo
