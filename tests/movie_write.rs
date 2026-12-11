@@ -1183,7 +1183,7 @@ fn aac() -> Vec<u8> {
         b"soun",
         stsd_of(&[mp4a()]),
         &[roll_sgpd(), sbgp_box(&[(2, 1), (1, 0), (3, 1)])],
-        Some(edts_v0(&[(100, -1), (120, 0)])),
+        Some(edts_v0(&[(100, -1), (118, 0)])),
     )
 }
 
@@ -1247,10 +1247,10 @@ fn aac_round_trip() {
         (2, *b"soun", 48000, 5 * 1024 + 500)
     );
     // The empty edit (100 at mvhd 1000) becomes a lead of 4800 ticks at 48 kHz; the rate-1 edit
-    // becomes the offset edit (segment_duration 0, media_time 0). tkhd: from media time 0
-    // to 4800 + 5620, ceil(10420 / 48) = 218, longer than the video (60 ticks at 600 = 100).
-    assert_eq!(st.edits, [edit(100, -1), edit(120, 0)]);
-    assert_eq!(a.edits, [edit(0, 0)]);
+    // becomes the offset edit (media_time 0) of 100 + 118 ticks, which is the tkhd duration,
+    // longer than the video (60 ticks at 600 = 100).
+    assert_eq!(st.edits, [edit(100, -1), edit(118, 0)]);
+    assert_eq!(a.edits, [edit(218, 0)]);
     assert_eq!(m.duration, 218);
     assert_eq!(&f[find(&f, b"mehd") + 12..][..4], &218u32.to_be_bytes());
     // Entry and hdlr as in the source.
@@ -1790,8 +1790,7 @@ fn copied_tracks_keep_order() {
     }
 }
 
-/// One `tmcd` (or `mebx`) track of id 2 and timescale `ts` under an `mvhd` timescale `mvhd_ts`:
-/// one 1-byte sample per tick count in the `stts` `runs`, and an `edts` of `edits` when not empty.
+/// One `tmcd` (or `mebx`) track, as [`timed_track`].
 fn timed_source(
     tmcd: bool,
     mvhd_ts: u32,
@@ -1799,12 +1798,31 @@ fn timed_source(
     runs: &[(u32, u32)],
     edits: &[(u32, i32)],
 ) -> Vec<u8> {
-    let n: u32 = runs.iter().map(|r| r.0).sum();
     let (handler, entry, gmhd) = if tmcd {
         (b"tmcd", tmcd_entry(), gmhd_box(true))
     } else {
         (b"meta", mebx_entry(), gmhd_box(false))
     };
+    timed_track(handler, entry, vec![gmhd], [mvhd_ts, ts], runs, edits)
+}
+
+/// One AAC track, as [`timed_track`].
+fn timed_audio(mvhd_ts: u32, ts: u32, runs: &[(u32, u32)], edits: &[(u32, i32)]) -> Vec<u8> {
+    timed_track(b"soun", mp4a(), Vec::new(), [mvhd_ts, ts], runs, edits)
+}
+
+/// One track of id 2 and timescale `ts` under an `mvhd` timescale `mvhd_ts`, with `minf_extra`
+/// in `minf`: one 1-byte sample per tick count in the `stts` `runs`, and an `edts` of `edits`
+/// when not empty.
+fn timed_track(
+    handler: &[u8; 4],
+    entry: Vec<u8>,
+    minf_extra: Vec<Vec<u8>>,
+    [mvhd_ts, ts]: [u32; 2],
+    runs: &[(u32, u32)],
+    edits: &[(u32, i32)],
+) -> Vec<u8> {
+    let n: u32 = runs.iter().map(|r| r.0).sum();
     let chunks: &[u32] = if n > 0 { &[MDAT0] } else { &[] };
     let mut t = Trak::video(2, &[]);
     t.handler = *handler;
@@ -1816,7 +1834,7 @@ fn timed_source(
         stsz(&vec![1; n as usize]),
         stco(chunks),
     ];
-    t.minf_extra.push(gmhd);
+    t.minf_extra = minf_extra;
     if !edits.is_empty() {
         t.trak_extra.push(edts_v0(edits));
     }
@@ -1913,9 +1931,68 @@ fn seg_0_stays_0() {
 }
 
 #[test]
-fn audio_edit_unchanged() {
-    let (f, _) = aac_copy(&aac());
-    assert_eq!(parse(&f).tracks[1].edits, [edit(0, 0)]);
+fn audio_edit_keeps_length() {
+    // The numbers of a phone file: 143360 ticks of media after the priming are 1950.5 ticks at
+    // 600, under an edit of 1920.
+    let source = timed_audio(600, 44100, &[(2, 72704)], &[(1920, 2048)]);
+    let (f, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(1920, 2048)]);
+    assert_eq!(tkhd_duration(&f, 1), 1920);
+    assert_eq!(m.duration, 1920);
+    // An edit of 1951 is the media rounded up; 1952 is longer than the media.
+    let source = timed_audio(600, 44100, &[(2, 72704)], &[(1951, 2048)]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(1951, 2048)]);
+    let source = timed_audio(600, 44100, &[(2, 72704)], &[(1952, 2048)]);
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
+    // 0 stays 0: the run to the end of the media.
+    let source = timed_audio(600, 44100, &[(2, 72704)], &[(0, 2048)]);
+    let (f, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(0, 2048)]);
+    assert_eq!(tkhd_duration(&f, 1), 1951);
+}
+
+#[test]
+fn audio_track_boxes() {
+    let smhd = || fbx(b"smhd", 0, 0, &[0; 4]);
+    // `stbl`, `minf`, `mdia` and `trak` children.
+    let copy = |[stbl, minf, mdia, trak]: [Vec<Vec<u8>>; 4]| {
+        let mut t = Trak::video(2, &[]);
+        t.handler = *b"soun";
+        t.timescale = 48000;
+        t.stbl = vec![
+            stsd_of(&[mp4a()]),
+            stts(&[(5, 1024), (1, 500)]),
+            stsc(&[(1, 6, 1)]),
+            stsz(&AUDIO_SIZES),
+            stco(&[MDAT0]),
+        ];
+        t.stbl.extend(stbl);
+        t.minf_extra = minf;
+        t.mdia_extra = mdia;
+        t.trak_extra = trak;
+        copy_track(&mp4(&moov(&[t.build()], &[]), 64), 0).map(|_| ())
+    };
+    let none = Vec::new;
+    let udta = || udta_box(&[bx(b"name", b"m")]);
+    let tref = tref_box(&[(b"cdsc", words(&[0]))]);
+    let all = [
+        vec![roll_sgpd(), sbgp_box(&[(6, 1)])],
+        vec![smhd(), hdlr(b"alis"), bx(b"dinf", &[])],
+        none(),
+        vec![udta(), meta_box(1), uuid_box(2), tref],
+    ];
+    assert_eq!(copy(all), Ok(()));
+    let refused = Err(Error::Unsupported("track box"));
+    // A listed box in another parent.
+    assert_eq!(copy([none(), none(), vec![udta()], none()]), refused);
+    assert_eq!(copy([none(), none(), none(), vec![smhd()]]), refused);
+    assert_eq!(copy([none(), none(), none(), vec![roll_sgpd()]]), refused);
+    // Two media headers, the one of another kind of track, a box that is not listed.
+    assert_eq!(copy([none(), vec![smhd(), smhd()], none(), none()]), refused);
+    assert_eq!(copy([none(), vec![gmhd_box(false)], none(), none()]), refused);
+    let elng = fbx(b"elng", 0, 0, b"en\0");
+    assert_eq!(copy([none(), none(), vec![elng], none()]), refused);
 }
 
 #[test]
