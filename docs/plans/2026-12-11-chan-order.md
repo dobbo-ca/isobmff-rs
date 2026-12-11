@@ -19,6 +19,8 @@ with no `chan` is unchanged.
 ## C1 Where
 
 `CopiedTrack::read`, for every `mp4a` entry (version 0, 1 and 2), after the existing `mp4a` checks.
+A version 0 entry is checked too: on Apple, a `qt  `-brand MOV with a version 0 entry can also be
+read by its `chan`, and the copy is an ISO file where the `esds` gives the order.
 A `chan` is looked for among the direct children of the entry and the children of its `wave`.
 More than one `chan` is `Unsupported("chan")`. The written entry keeps `chan` where it is a direct
 child; a `chan` inside `wave` is dropped with the `wave` (it agrees, so the `esds` order is the
@@ -95,7 +97,11 @@ Byte-builder tests in `tests/movie_write.rs`:
 
 - agrees and is copied: no `chan`; `Stereo` tag with configuration 2; `MPEG_5_1_D` with 6;
   bitmap 0x3 with 2; descriptions [3, 1, 2, 5, 6, 4] with 6; `chan` inside `wave` (version 1
-  entry) with 6 and `MPEG_5_1_D`, dropped with the `wave`.
+  entry) with 6 and `MPEG_5_1_D`, dropped with the `wave`; HE-AAC with explicit SBR signalling
+  (`AudioSpecificConfig` bits: `audioObjectType` 5, `samplingFrequencyIndex` 6, `channelConfiguration`
+  2, then the extension fields `extensionSamplingFrequencyIndex` 3 and `audioObjectType` 2) with a
+  `Stereo` `chan`, which shows that `channelConfiguration` is read at bit 9, before the extension
+  fields (the same bytes with a `Mono` `chan` are refused).
 - refused, `Unsupported("chan")`: bitmap 0x3F with 6 (the ffmpeg case); `MPEG_5_1_A` with 6;
   `Stereo` with 6 (count); descriptions [1, 2, 3, 4, 5, 6] with 6; a description label 0; an
   unknown tag; configuration 0 with a `chan`; two `chan`; a `chan` with an `esds` that does not
