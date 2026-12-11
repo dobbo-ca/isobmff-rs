@@ -600,13 +600,13 @@ fn durations_and_versions() {
 
 #[test]
 fn video_lead_as_empty_edit() {
-    // A copy of a source with a lead: [empty 26, edit 100 with media_time 10] at mvhd 1000, ts
-    // 600, the first sample at cts 20. The empty edit is written as it is (no shift of the
-    // media), tkhd = 26 + 100, and the sidx EPT = (20 - 10) + 26 * 600 / 1000 (15.6, half up
-    // 16) = 26.
+    // A copy of a source with a lead: [empty 26, edit 100 with media_time 0] at mvhd 1000, ts
+    // 600, the first sample at cts 0 (S = 0). The empty edit is written as it is (no shift of the
+    // media), tkhd = 26 + 100, and the sidx EPT = (0 - 0) + 26 * 600 / 1000 (15.6, half up
+    // 16) = 16.
     let s = src(1000, 600);
-    let edits = [edit(26, -1), edit(100, 10)];
-    let (f, head_len) = file(&spec(&s, &edits, 20), &[S(20, KEY, vec![1])]);
+    let edits = [edit(26, -1), edit(100, 0)];
+    let (f, head_len) = file(&spec(&s, &edits, 0), &[S(20, KEY, vec![1])]);
     let m = parse(&f);
     let t = &m.tracks[0];
     assert_eq!(t.edits, edits);
@@ -614,12 +614,12 @@ fn video_lead_as_empty_edit() {
     assert_eq!((f[e + 8], u32_at(&f, e + 12)), (0, 2));
     assert_eq!(
         [16, 20, 24, 28, 32].map(|i| u32_at(&f, e + i)),
-        [26, u32::MAX, 0x0001_0000, 100, 10]
+        [26, u32::MAX, 0x0001_0000, 100, 0]
     );
     assert_eq!(u32_at(&f, t.tkhd.offset as usize + 20), 126);
     assert_eq!(m.duration, 126);
-    assert_eq!(samples(&m, &f)[0].dts, 20);
-    assert_eq!(sidx_of(&m, &f, head_len).ept, 26);
+    assert_eq!(samples(&m, &f)[0].dts, 0);
+    assert_eq!(sidx_of(&m, &f, head_len).ept, 16);
 }
 
 #[test]
@@ -1017,18 +1017,31 @@ fn copy_edits_vectors() {
         copy_edits(&[], 20, 10, 61, 600, 1000).unwrap().edits,
         [edit(102, 10)]
     );
-    // The vector with an empty edit E = 26 at mvhd 1000, ts 600: the copy keeps the empty edit
-    // and the media is not shifted by it: shift S = 10, the edit gets media_time + S and keeps
-    // the source's 100.
-    let c = copy_edits(&[empty_edit(26), edit(100, 0)], 20, 10, 60, 600, 1000).unwrap();
-    assert_eq!(c.shift, 10);
-    assert_eq!(c.edits, [empty_edit(26), edit(100, 10)]);
+    // The vector with an empty edit E = 26 at mvhd 1000, ts 600 and S = 10 (delta 20, p0 10) is
+    // refused: a lead before a media_time above 0 (0 + S).
+    assert_eq!(
+        copy_edits(&[empty_edit(26), edit(100, 0)], 20, 10, 60, 600, 1000),
+        Err(Error::Unsupported("timing: empty edit with media_time"))
+    );
+    // With S = 0 (delta 20, p0 20, p_end 70) the lead is kept, the edit keeps the source's 100
+    // and media_time 0.
+    let c = copy_edits(&[empty_edit(26), edit(100, 0)], 20, 20, 70, 600, 1000).unwrap();
+    assert_eq!(c.shift, 0);
+    assert_eq!(c.edits, [empty_edit(26), edit(100, 0)]);
     // dts = q - delta + shift in decode order, cts = pts + shift.
-    let (q, r) = ([10u64, 20, 30, 40, 50], [10u64, 50, 30, 20, 40]);
+    let (q, r) = ([20u64, 30, 40, 50, 60], [20u64, 60, 40, 30, 50]);
     let dts: Vec<u64> = q.iter().map(|p| p + c.shift - 20).collect();
     let cts: Vec<u64> = r.iter().map(|p| p + c.shift).collect();
     assert_eq!(dts, [0, 10, 20, 30, 40]);
     assert_eq!(cts, [20, 60, 40, 30, 50]);
+    // A negative p0 gives S = 5 with delta 0: the lead is refused, and the same source without
+    // an empty edit is copied with media_time 5.
+    assert_eq!(
+        copy_edits(&[empty_edit(26), edit(100, 0)], 0, -5, 60, 600, 1000),
+        Err(Error::Unsupported("timing: empty edit with media_time"))
+    );
+    let c = copy_edits(&[edit(100, 0)], 0, -5, 60, 600, 1000).unwrap();
+    assert_eq!((c.shift, c.edits), (5, vec![edit(100, 5)]));
     // Source media_time 5 and S = 0: the copy's edit list is the source's.
     let c = copy_edits(&[edit(50, 5)], 0, 10, 60, 600, 600).unwrap();
     assert_eq!(c.shift, 0);

@@ -59,8 +59,9 @@ const NOT_COPIED: [&str; 8] = [
 ];
 const TIMING: Error = Error::Unsupported("timing");
 const BITRATE: Error = Error::Unsupported("bitrate");
-/// A source empty edit of more than 0 ticks before an edit with `media_time` above 0: the copy
-/// would carry that shape, and it is not shown in sync by every player.
+/// A source empty edit of more than 0 ticks before an edit with `media_time` above 0, or (video
+/// copy) before a copy whose shift `S` is above 0: the copy would carry that shape, and it is not
+/// shown in sync by every player.
 const EMPTY_WITH_MEDIA_TIME: Error = Error::Unsupported("timing: empty edit with media_time");
 
 /// The edit list of a copy whose times are shifted, from [`copy_edits`].
@@ -84,8 +85,8 @@ pub struct EditCopy {
 /// - A source edit list `[edit]` or `[empty, edit]`: the other edit gets `media_time + S`; an
 ///   empty edit of `E > 0` ticks of `mvhd_ts` is kept in front of it, unchanged (rate 1), and
 ///   the edit keeps the source `segment_duration` (0 stays 0). An empty edit of 0 ticks is not
-///   written. `E > 0` with a `media_time` above 0 is `Unsupported("timing: empty edit with
-///   media_time")`.
+///   written. `E > 0` with a `media_time` above 0 or with `S > 0` is
+///   `Unsupported("timing: empty edit with media_time")`.
 /// - No source edit list: no edit when `S = 0`; else one edit with `media_time = S` and
 ///   `segment_duration = ceil(p_end * mvhd_ts / ts)`, so the presentation runs from 0 to `p_end`.
 ///
@@ -99,12 +100,14 @@ pub struct EditCopy {
 /// assert_eq!(c.shift, 10);
 /// let one = Edit { segment_duration: 60, media_time: 10, rate_integer: 1, rate_fraction: 0 };
 /// assert_eq!(c.edits, [one]);
-/// // An empty edit of 26 at mvhd 1000 stays an empty edit; the other edit gets `media_time` 10.
+/// // An empty edit of 26 at mvhd 1000 stays an empty edit where S = 0 (p0 20).
 /// let empty = Edit { segment_duration: 26, media_time: -1, ..one };
 /// let src = Edit { segment_duration: 100, media_time: 0, ..one };
-/// let c = copy_edits(&[empty, src], 20, 10, 60, 600, 1000)?;
-/// assert_eq!(c.shift, 10);
-/// assert_eq!(c.edits, [empty, Edit { segment_duration: 100, ..one }]);
+/// let c = copy_edits(&[empty, src], 20, 20, 70, 600, 1000)?;
+/// assert_eq!(c.shift, 0);
+/// assert_eq!(c.edits, [empty, src]);
+/// // With S = 10 (p0 10) it is refused: a lead before a `media_time` above 0.
+/// assert!(copy_edits(&[empty, src], 20, 10, 60, 600, 1000).is_err());
 /// # Ok::<(), isobmff::Error>(())
 /// ```
 ///
@@ -112,10 +115,10 @@ pub struct EditCopy {
 ///
 /// [`Error::Unsupported`]: `"edit list"` for another shape of the source edit list (more than
 /// two edits, two edits that are not an empty edit followed by a non-empty edit, a `media_time`
-/// below -1) or a
-/// `media_rate` other than 1; `"timing"` for a timescale of 0, no source edit list and
-/// `p_end <= 0` (nothing is presented), or a result that does not fit (`S` or `media_time` past
-/// `i64`, `segment_duration` past `u64`).
+/// below -1) or a `media_rate` other than 1; `"timing: empty edit with media_time"` for an empty
+/// edit of `E > 0` before an edit with `media_time` above 0 or with `S > 0`; `"timing"` for a
+/// timescale of 0, no source edit list and `p_end <= 0` (nothing is presented), or a result that
+/// does not fit (`S` or `media_time` past `i64`, `segment_duration` past `u64`).
 pub fn copy_edits(
     source: &[Edit],
     delta: i128,
@@ -161,7 +164,7 @@ pub fn copy_edits(
             if let [e] = empty
                 && e.segment_duration > 0
             {
-                if last.media_time > 0 {
+                if last.media_time > 0 || shift > 0 {
                     return Err(EMPTY_WITH_MEDIA_TIME);
                 }
                 edits.push(*e);
