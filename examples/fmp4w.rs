@@ -87,6 +87,15 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
     let Some(t) = av01_track(&movie) else {
         return Ok(Outcome::Skip("no-av01-track"));
     };
+    // An AVIF whose major brand is `avif`, or that lacks `avis`, is read by ffmpeg as its still
+    // image (one packet), not as the track, so ffprobe on the source cannot be compared.
+    if movie
+        .ftyp
+        .as_ref()
+        .is_some_and(|f| f.has_brand(b"avif") && (&f.major.0 == b"avif" || !f.has_brand(b"avis")))
+    {
+        return Ok(Outcome::Skip("avif-read-as-image-by-ffmpeg"));
+    }
     let Some(entry) = t.entries.first() else {
         return Ok(Outcome::Skip("no-entry"));
     };
