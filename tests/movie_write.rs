@@ -999,7 +999,7 @@ fn copy_edits_vectors() {
     assert_eq!(c.edits, [edit(76, 10)]);
     // dts = q - delta + shift in decode order, cts = pts + shift.
     let (q, r) = ([10u64, 20, 30, 40, 50], [10u64, 50, 30, 20, 40]);
-    let dts: Vec<u64> = q.iter().map(|p| p - 20 + c.shift).collect();
+    let dts: Vec<u64> = q.iter().map(|p| p + c.shift - 20).collect();
     let cts: Vec<u64> = r.iter().map(|p| p + c.shift).collect();
     assert_eq!(dts, [16, 26, 36, 46, 56]);
     assert_eq!(cts, [36, 76, 56, 46, 66]);
