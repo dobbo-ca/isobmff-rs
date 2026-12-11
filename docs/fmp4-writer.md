@@ -46,7 +46,7 @@ pub struct WriteSample { pub duration: u32, pub cto: i32, pub flags: u32 }
 impl WriteSample { pub fn copy(s: &Sample) -> Self }  // duration, cto, flags (moov sample: 0 or non-sync)
 pub fn video_flags(sync: bool, intra: bool, unreferenced: bool) -> u32;
 
-pub struct CopiedTrack { /* owned: tkhd, mdhd payloads; hdlr, entry, sgpd boxes; sbgp runs; offset edit; start */ }
+pub struct CopiedTrack { /* owned: tkhd, mdhd payloads; hdlr, entry, sgpd boxes; sbgp runs; edits; start */ }
 impl CopiedTrack {
     pub fn read<R: Read + Seek>(movie: &Movie, track: &Track, r: R, limits: &Limits, cancel: &AtomicBool) -> Result<Self, Error>;
     pub fn entry(&self) -> &[u8];  // the `mp4a`, `mebx` or `tmcd` entry the copy carries
@@ -122,7 +122,7 @@ moov
                      stbl: stsd (1 entry), stts, stsc, stsz, stco (all empty)
          (raw) the trak-level boxes of the source track with the video track id
   trak   per copied audio track, in MovieSpec::audio order:
-         tkhd (source payload; duration), edts/elst (the offset edit) when the source has an edit,
+         tkhd (source payload; duration), edts/elst (the offset edit, after the empty edit when the source has one of more than 0 ticks) when the source has an edit,
          mdia: mdhd (source payload; duration = sum of the sample durations), hdlr (copied),
                minf: smhd (version 0, the source balance), dinf as above,
                      stbl: stsd (1 entry: CopiedTrack::entry), stts, stsc, stsz, stco
@@ -199,56 +199,57 @@ and the writer never writes a `traf` `sgpd`.
   `[empty, edit]` whose edit has `segment_duration` 0 counts the empty edit plus the run to the
   end. Vectors at `ts` 600, `mvhd_ts` 1000: `[edit(0, media_time 10)]` with media 0 to 90 gives
   `ceil(80 * 1000 / 600)` = 134; `[empty(7), edit(0, media_time 0)]` with media 0 to 80 gives
-  7 + 134 = 141.
+  7 + 134 = 141. A copy keeps the source empty edit, so for `[empty(E), edit(seg)]` it is
+  `E + seg`, or with `seg` 0 `E` plus the media from `media_time`, rounded up. That can differ
+  from the value of a writer that added the lead, rounded to whole media ticks, to the decode times.
 - `mvhd` and `mehd`: the largest `tkhd` duration, audio tracks included.
 
 ### Edit list of a shifted copy
 
 `copy_edits` gives the video edit list of a copy whose `i`-th decode time in decode order is
-`q[i] - delta + S + E'`, with `q` the kept presentation times in ascending order, where `delta` is the copy's reorder delay, `p0` its first presentation time, `p_end` the end of
-the source presentation, `S = max(0, delta - p0)` the shift that keeps the first decode time (the
-first `tfdt`, unsigned) at 0 or above and `E'` the source empty edit in the media timescale. All
-times are in the media timescale `ts`. Without a source empty edit the rule keeps every frame at
-its source presentation time on the movie timeline (14496-12 8.6.6); with one, within half a
-tick of `ts`. The copy never has an empty edit (`media_time` -1),
-which some players ignore in a progressive file:
+`q[i] - delta + S`, with `q` the kept presentation times in ascending order, where `delta` is the
+copy's reorder delay, `p0` its first presentation time, `p_end` the end of the source
+presentation and `S = max(0, delta - p0)` the shift that keeps the first decode time (the first
+`tfdt`, unsigned) at 0 or above. All times are in the media timescale `ts`. A source lead (an
+empty edit) does not shift the media: the copy keeps it as an empty edit, in front of the other
+edit, because some players ignore a `tfdt` that starts above 0 in a fragmented file and would
+play the media at 0:
 
-- a source edit list `[edit]` or `[empty, edit]`: an empty edit of `E` ticks of `mvhd_ts`
-  becomes the start shift `E' = (2 * E * ts + mvhd_ts) / (2 * mvhd_ts)`, `E * ts / mvhd_ts`
-  rounded half up (0 without an empty edit; the error is at most half a tick of `ts`); the
-  other edit gets `media_time + S` and `segment_duration + E` (0 stays 0), so the copy presents
-  from 0 to `E + segment_duration` as the source does. `E' > 0` with a source `media_time` above
-  0 (a trimmed head, or AAC priming) is `Unsupported("timing: empty edit with media_time")`: the
-  shift would present the media that the source hides before `media_time`;
+- a source edit list `[edit]` or `[empty, edit]`: an empty edit of `E > 0` ticks of `mvhd_ts` is
+  kept as it is (`media_time` -1, rate 1, `segment_duration` `E`); an empty edit of `E` = 0 is
+  not written. The other edit gets `media_time + S` and keeps the source `segment_duration` (0
+  stays 0), so the copy presents from 0 to `E + segment_duration` as the source does. `E > 0`
+  with a source `media_time` above 0 (a trimmed head, or AAC priming) is
+  `Unsupported("timing: empty edit with media_time")`: the copy would carry that shape, which is
+  not shown in sync by every player;
 - no source edit list: no edit when `S = 0`; otherwise one edit with `media_time = S` and
   `segment_duration = ceil(p_end * mvhd_ts / ts)`, so the presentation runs from 0 to `p_end`
   (a `segment_duration` of `p_end - p0` would end it early when `p0 > 0`).
 
-`EditCopy::shift` is `S + E'`. The writer takes decode times from the caller (the first one is
+`EditCopy::shift` is `S`. The writer takes decode times from the caller (the first one is
 `TrackHeader::start`, then the sample durations), so the caller adds the shift: decode times
 `q[i] - delta + shift` with `q` the kept presentation times in ascending order, composition times
 `pts + shift`.
 
 Vector: `ts` = `mvhd_ts` = 600, no source edit list, kept presentation times 10 to 50, `p_end` 60,
 decode order 10, 50, 30, 20, 40: `delta` = 20, `S` = 10, one edit of `media_time` 10 and
-`segment_duration` 60 (100 at `mvhd_ts` 1000). With a source empty edit `E` = 26 before the
-rate-1 edit, `mvhd_ts` 1000, `ts` 600: `E' = (2*26*600 + 1000) / 2000 = 16` (15.6 rounded), shift
-26, decode times 16, 26, 36, 46, 56, composition times in decode order 36, 76, 56, 46, 66, and
-only the rate-1 edit with `media_time_src + 10` and `segment_duration_src + 26`. `E` = 25 gives exactly 15; `mvhd_ts` 1000, `ts`
-100, `E` = 5 gives 1 (half up). Any other source shape, an edit whose `media_rate` is not 1, a
-`media_time` below -1 is `Unsupported("edit list")`; a timescale of 0, `p_end <= 0` without a
-source edit list or a result past `i64`/`u64` is `Unsupported("timing")`.
-An `av01` copy has `delta` 0, so `S = 0` whenever `p0 >= 0`, and the edit list is the source's
-when the source has no empty edit (otherwise only its rate-1 edit, with shift `E'`).
+`segment_duration` 60 (100 at `mvhd_ts` 1000). With the source edit list `[empty(26), edit(100,
+media_time 0)]`, `mvhd_ts` 1000, `ts` 600: shift 10, edits `[(26, -1), (100, 10)]`, decode times
+0, 10, 20, 30, 40 and composition times in decode order 20, 60, 40, 30, 50. `[empty(7), edit(50,
+0)]` gives shift 0 and `[(7, -1), (50, 0)]`; with a `segment_duration` of 0, `[(7, -1), (0, 0)]`.
+`[empty(0), edit(50, 5)]` gives `[(50, 15)]` at `S` = 10. Any other source shape, an edit whose
+`media_rate` is not 1, a `media_time` below -1 is `Unsupported("edit list")`; a timescale of 0,
+`p_end <= 0` without a source edit list or a result past `i64`/`u64` is `Unsupported("timing")`.
+An `av01` copy has `delta` 0, so `S = 0` whenever `p0 >= 0`, and the edit list is the source's.
 
-Copied tracks do not go through `copy_edits`: their edit is the offset edit below.
+Copied tracks do not go through `copy_edits`: their edits are the ones below.
 
 ### Copied tracks
 
 `CopiedTrack::read(movie, track, r, limits, cancel)` reads, from the file the track was parsed
 from, an owned copy of everything the writer needs: the `tkhd` and `mdhd` payloads, the whole
 `hdlr` and sample entry, for a `meta` or `tmcd` track the whole media header, the whole `sgpd`
-boxes of `stbl`, the runs of its `sbgp` boxes, the edit, and the decode times of every sample (the
+boxes of `stbl`, the runs of its `sbgp` boxes, the edits, and the decode times of every sample (the
 first one and the end of the last).
 
 Track kinds:
@@ -276,24 +277,23 @@ An `mdhd` timescale of 0 is `Unsupported("timing")` for every kind.
 The copied tracks are written in the order of `MovieSpec::audio`, after the video track, in
 `moov`, in `mvex` and in each `moof`. The caller gives them in source `trak` order.
 
-The edit: a copied track carries at most one offset edit (rate 1, `media_time` = the source's,
-the priming for audio) and never an empty edit (`media_time` -1), which some players ignore in a
-progressive file. A source `[empty(d), edit]` whose lead (below) is above 0 and whose
-`media_time` is above 0 is `Unsupported("timing: empty edit with media_time")`: priming cannot be
-cut. Otherwise it gives the offset edit and
-moves every decode time later by `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)`, `d * ts / mvhd_ts`
-rounded half up as for video (the first `tfdt` included).
+The edit: a copied track carries the source's edits, at most two: an empty edit (`media_time` -1,
+rate 1, the source `segment_duration`) when the source has one of more than 0 ticks, then one
+offset edit (rate 1, `media_time` = the source's, the priming for audio). The media is not
+shifted: the first `tfdt` is the first source decode time. A source `[empty(d), edit]` with `d`
+above 0 and a `media_time` above 0 is `Unsupported("timing: empty edit with media_time")`:
+priming cannot be cut.
 
-The edit keeps the length of the source edit. With `seg` the source edit's `segment_duration`,
-`mts` the `mvhd` timescale, `ts` the `mdhd` timescale, `d` the source empty edit (0 without one)
-and `sum` the media from `media_time` to the decode end of the last sample (0 without samples):
-`seg` 0 stays 0; `seg` above 0 with `sum * mts <= (seg - 1) * ts` (the media ends at least one
-movie tick before the edit) is `Unsupported("edit list")`; else `segment_duration` is `seg + d`
-(past `u64` is `Unsupported("timing")`). So an end trim of the source audio is kept. The `tkhd`
-duration is the sum over the written edits of their `segment_duration`; an edit with
-`segment_duration` 0 counts the media from its `media_time` to the end of the media, in the `mvhd`
-timescale, rounded up; without an edit it is the media from the first decode time to the end, in
-the `mvhd` timescale, rounded up. The movie lasts as long as the longest track.
+The offset edit keeps the length of the source edit. With `seg` the source edit's
+`segment_duration`, `mts` the `mvhd` timescale, `ts` the `mdhd` timescale and `sum` the media from
+`media_time` to the decode end of the last sample (0 without samples): `seg` 0 stays 0; `seg`
+above 0 with `sum * mts <= (seg - 1) * ts` (the media ends at least one movie tick before the
+edit) is `Unsupported("edit list")`; else `segment_duration` is `seg`. So an end trim of the
+source audio is kept. The `tkhd` duration is the sum over the written edits of their
+`segment_duration` (the empty edit included); an edit with `segment_duration` 0 counts the media
+from its `media_time` to the end of the media, in the `mvhd` timescale, rounded up; without an
+edit it is the media from the first decode time to the end, in the `mvhd` timescale, rounded up.
+The movie lasts as long as the longest track.
 
 It accepts only what has been checked to play, and QuickTime `mp4a` entries (below):
 
@@ -312,8 +312,8 @@ It accepts only what has been checked to play, and QuickTime `mp4a` entries (bel
 | `sgpd` or `sbgp` in a `traf` of the source | `Unsupported("fragment sample groups")` |
 | an `sbgp` `group_description_index` above 0xFFFF (legal in `stbl`, read as fragment-local in a `traf`) | `Unsupported("group index")` |
 | an edit list other than none, `[edit]` or `[empty, edit]` at rate 1 with a last `media_time` of 0 or more; an edit longer than its media (rule above) | `Unsupported("edit list")` |
-| an `mdhd` timescale of 0; an `mvhd` timescale of 0 (with or without an edit list); a lead past `u64`; a decode time below 0; an edit length or decode end past `u64` | `Unsupported("timing")` |
-| an empty edit with a lead above 0 before an edit with `media_time` above 0 | `Unsupported("timing: empty edit with media_time")` |
+| an `mdhd` timescale of 0; an `mvhd` timescale of 0 (with or without an edit list); a decode time below 0; a decode end past `u64`; a sum of edit lengths past `u64` (at `finish`) | `Unsupported("timing")` |
+| an empty edit of more than 0 ticks before an edit with `media_time` above 0 | `Unsupported("timing: empty edit with media_time")` |
 | an `sbgp` that is not one whole box of version 0 or 1, whose runs do not fit, or that covers more samples than the track has | `Malformed("sbgp")` |
 
 Boxes that the copy would drop with no error are rejected instead until the copy carries them.
@@ -453,12 +453,13 @@ The `sidx` `earliest_presentation_time` is on the presentation timeline, after t
 8.6.6), in the video `mdhd` timescale:
 
 ```
-EPT = max(0, cts - media_time) + floor(empty * timescale / mvhd timescale)
+EPT = max(0, cts - media_time) + (2 * empty * timescale + mvhd timescale) / (2 * mvhd timescale)
 ```
 
 `cts` is the least composition time of the first fragment (its first decode time: `av01` samples
 have no composition offsets), `media_time` is that of the first edit that is not empty and `empty`
-the sum of the empty edits before it. Without edits `EPT = cts`. When the clamp takes effect
+the sum of the empty edits before it (the second term is half up, as the copy keeps the empty
+edit and does not shift the media). Without edits `EPT = cts`. When the clamp takes effect
 (`media_time > cts`), the `media_time - cts` ticks before the edit come off the first
 references' `subsegment_duration` (carried on when they are longer than one fragment), so each
 later reference starts where the one before ends
@@ -507,12 +508,12 @@ switches near `u32::MAX`; every error without a panic and the spent writer; `max
 `max_alloc` at its exact bound, cancel; a property test of random streams. The unit tests in
 `src/movie_write.rs` pin the fragment size at 2^31, the earliest presentation time, the `tkhd`
 duration, the `btrt` window boundary and the flag rules. The audio tests: `copy_edits` on the
-vector above (60 at `mvhd_ts` 600, 100 at 1000), with an empty edit added (`E` = 26, 25 and the
-half-up 5 at `ts` 100: shift, decode and composition times, no empty edit), with a source
+vector above (60 at `mvhd_ts` 600, 100 at 1000), with an empty edit added (`E` = 26: it is kept,
+shift 10, `[(26, -1), (100, 10)]`, decode and composition times; `E` = 7, `E` = 0, `seg` 0), with a source
 `media_time` of 5 and `S = 0`, and every `Unsupported` shape; a synthetic AAC source (an empty
 edit and a rate-1 edit, an ffmpeg-style `roll` group of runs 2 x 1, 1 x 0, 3 x 1) copied across
-three fragments and read back (entry, `hdlr` and `sgpd` bytes, the offset edit and the lead of
-the empty edit, decode times, durations with the last one, flags, the `sbgp` of each `traf`, the
+three fragments and read back (entry, `hdlr` and `sgpd` bytes, the empty edit and the offset edit,
+decode times (the source's), durations with the last one, flags, the `sbgp` of each `traf`, the
 `iso6` brands, the exact bytes of an audio `traf`), and the `iso5` brands without groups; every
 `CopiedTrack::read` error, `wave`, `traf`-level `sgpd`, `saiz` and
 `sdtp`, a group index above 0xFFFF and the edit lists it refuses included; the writer's audio
@@ -528,8 +529,8 @@ header and entry bytes, no `smhd`), the order of the copied tracks in `moov`, `m
 short, rounded up, with an empty edit, `seg` 0, no samples), an `mdhd` timescale of 0, `tref`
 placed before `mdia`, a `tref` id of 0, every `tref` error and a `tref` that names a track the
 caller dropped. The `tapt` tests: unscaled byte for byte, scaled 1920x1080 to 1280x720 and to 960x540 (the vectors above),
-every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The audio track tests: the edit length rule for audio (shorter, rounded up, one tick too long, `seg` 0), every box of the list in its own parent, `udta`, `smhd` and `sgpd` in a wrong one, two media headers, one of another kind, a box not in the list, padding at every level and the `smhd` balance. The unit tests also pin the edit rule, a lead that is not a whole number of track
-ticks rounded half up included. `tests/alloc.rs` checks that 1000
+every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The audio track tests: the edit length rule for audio (shorter, rounded up, one tick too long, `seg` 0), every box of the list in its own parent, `udta`, `smhd` and `sgpd` in a wrong one, two media headers, one of another kind, a box not in the list, padding at every level and the `smhd` balance. The unit tests also pin the edit rule and the half-up earliest presentation time. A video copy with a lead goes
+through the writer (`elst` bytes, `tkhd`, `sidx` EPT 26). `tests/alloc.rs` checks that 1000
 fragments cost no more heap than 10 beyond their `sidx` entries. The CI oracle rewraps the `av01`
 tracks of the corpus, with their `soun` tracks when all of them can be copied, and compares them
 with ffprobe and ffmpeg, audio packets included (docs/parity.md, "Fragmented MP4 writer"). The
