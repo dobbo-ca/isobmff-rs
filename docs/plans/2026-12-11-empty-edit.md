@@ -21,13 +21,15 @@ the copies are for progressive playback.
    time. An empty edit with `E` = 0 is no lead and is not written.
 2. The edit after the empty edit keeps the source `seg`. A `seg` of 0 stays 0.
 3. `tkhd` is the sum of the written edits (`track_duration`, unchanged): `E + seg`, and with `seg` 0
-   `E` plus the media from `m` to its end, rounded up. That can be 1 tick below the old value; `mvhd`
-   and `mehd` follow, by their unchanged rules.
+   `E` plus the media from `m` to its end, rounded up. That can differ from the old value (the old
+   lead was rounded to whole media ticks); `mvhd` and `mehd` follow, by their unchanged rules.
 4. `sidx` EPT: `max(0, cts - m) + E'_v` with `E'_v` half up (`earliest`; it was a floor). With rule
    1 the value is the old one.
 5. `E > 0` before an edit with `m > 0` stays `Unsupported("timing: empty edit with media_time")`.
    The test is now `E > 0` (it was `E' > 0`): the copy would carry this shape, and the proof could
-   not show it in sync on Firefox (its case C).
+   not show it in sync on Firefox (a lead before a priming `media_time`). The copy of a video with
+   `S > 0` writes `[(E, -1), (seg, S)]`, which the proof did not cover; for `av01` the decode delay
+   is 0, so `S` is 0 whenever the first time is 0 or more.
 6. `mvhd` timescale 0 stays `Unsupported("timing")`.
 
 `CopiedTrack` holds its edits as a `Vec<Edit>` (at most two); `audio_trak` writes them all. `edts`

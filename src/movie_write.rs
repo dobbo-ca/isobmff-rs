@@ -192,10 +192,10 @@ struct Group {
 /// `mebx` timed metadata (handler `meta`) or `tmcd` time code (handler `tmcd`). It holds owned
 /// copies of its `tkhd` and `mdhd` payloads, its `hdlr` and sample entry (whole boxes), for a
 /// `meta` or `tmcd` track its media header (`gmhd`, `nmhd` or `sthd`, whole), the `sgpd` boxes
-/// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edit and the decode time of its
+/// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edits and the decode time of its
 /// first sample. The writer writes the headers with new durations, the entry, `hdlr`, media
 /// header and `sgpd` byte for byte (a QuickTime `mp4a` entry of version 1 or 2 as version 0), the
-/// edit, and one `sbgp` per grouping type in each `traf`,
+/// edits, and one `sbgp` per grouping type in each `traf`,
 /// cut from the source runs by sample number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopiedTrack {
@@ -1942,7 +1942,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         track_duration(&a.t.edits, a.t.start, a.next_dts, a.ts, self.mvhd_ts)
     }
 
-    /// The `trak` of a copied track: `tkhd` and `mdhd` with new durations, the edit, `hdlr`,
+    /// The `trak` of a copied track: `tkhd` and `mdhd` with new durations, the edits, `hdlr`,
     /// the source media header (`smhd` for audio), `dinf`, then `stbl` with the entry, empty
     /// tables and the `sgpd` boxes.
     fn audio_trak(&self, o: &mut Out, a: &Audio<'_>) -> Result<(), Error> {

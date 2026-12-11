@@ -200,8 +200,8 @@ and the writer never writes a `traf` `sgpd`.
   end. Vectors at `ts` 600, `mvhd_ts` 1000: `[edit(0, media_time 10)]` with media 0 to 90 gives
   `ceil(80 * 1000 / 600)` = 134; `[empty(7), edit(0, media_time 0)]` with media 0 to 80 gives
   7 + 134 = 141. A copy keeps the source empty edit, so for `[empty(E), edit(seg)]` it is
-  `E + seg`, or with `seg` 0 `E` plus the media from `media_time`, rounded up. That can be 1 tick
-  below the value of a writer that added the lead to the decode times.
+  `E + seg`, or with `seg` 0 `E` plus the media from `media_time`, rounded up. That can differ
+  from the value of a writer that added the lead, rounded to whole media ticks, to the decode times.
 - `mvhd` and `mehd`: the largest `tkhd` duration, audio tracks included.
 
 ### Edit list of a shifted copy
@@ -249,7 +249,7 @@ Copied tracks do not go through `copy_edits`: their edits are the ones below.
 `CopiedTrack::read(movie, track, r, limits, cancel)` reads, from the file the track was parsed
 from, an owned copy of everything the writer needs: the `tkhd` and `mdhd` payloads, the whole
 `hdlr` and sample entry, for a `meta` or `tmcd` track the whole media header, the whole `sgpd`
-boxes of `stbl`, the runs of its `sbgp` boxes, the edit, and the decode times of every sample (the
+boxes of `stbl`, the runs of its `sbgp` boxes, the edits, and the decode times of every sample (the
 first one and the end of the last).
 
 Track kinds:
