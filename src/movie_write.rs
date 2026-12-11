@@ -597,17 +597,20 @@ fn runs_from(
     (i, used)
 }
 
-/// The `udta`, `meta` and `uuid` boxes of a source, owned, for a [`MovieWriter`] that copies them
-/// byte for byte ([`MovieSpec::raw`]): whole boxes, in file order, by level. A `meta` inside a
-/// `udta` goes with its `udta`, once. The writer puts the top-level boxes between `ftyp` and
-/// `moov`, the `moov` children after `mvex` and the `trak` children after the `mdia` of the
-/// written track with the same source track id.
+/// The `udta`, `meta` and `uuid` boxes of a source, and the `tref` of each track, owned, for a
+/// [`MovieWriter`] that copies them byte for byte ([`MovieSpec::raw`]): whole boxes, in file
+/// order, by level. A `meta` inside a `udta` goes with its `udta`, once. The writer puts the
+/// top-level boxes between `ftyp` and `moov`, the `moov` children after `mvex` and the `trak`
+/// children after the `mdia` of the written track with the same source track id. The `tref` of
+/// a track goes after its `tkhd`, `tapt` and `edts` and before its `mdia`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawHead {
     top: Vec<u8>,
     moov: Vec<u8>,
     /// Per source track id, its `trak` children.
     traks: Vec<(u32, Vec<u8>)>,
+    /// Per source track id, its `tref` box; empty for none.
+    trefs: Vec<(u32, Vec<u8>)>,
 }
 
 impl RawHead {
@@ -615,13 +618,18 @@ impl RawHead {
     /// [`Track::raw`]: every `udta` and `uuid`, and every `meta` that is not in a `udta`) from
     /// `r`, the file it was parsed from. Limits: `max_alloc` (every byte copied and the list of
     /// extents), cancel (per box). A box whose size field is 0 (to the end of its parent) gets
-    /// its real size, as a top-level box moves in front of `moov`.
+    /// its real size, as a top-level box moves in front of `moov`. It also reads the `tref` of
+    /// each track as a whole box.
     ///
     /// # Errors
     ///
     /// [`Error::Truncated`] for a box past the end of `r`; [`Error::Unsupported`] `"box size"`
-    /// for a box of size 0 whose real size is past `u32`; [`Error::Io`] from the reader;
-    /// [`Error::LimitExceeded`] `Alloc`; [`Error::OutOfMemory`]; [`Error::Cancelled`].
+    /// for a box of size 0 whose real size is past `u32`, `"tref"` for a track with more than
+    /// one `tref`, `"tref id"` for a `tref` id other than 0 that is not the id of a track of
+    /// `movie`; [`Error::Malformed`] `"tref"` for a `tref` that is not one whole box with a
+    /// 32-bit size, or whose child is not a whole box with a 32-bit size of at least 8 and a
+    /// payload of whole 32-bit ids; [`Error::Io`] from the reader; [`Error::LimitExceeded`]
+    /// `Alloc`; [`Error::OutOfMemory`]; [`Error::Cancelled`].
     pub fn read<R: Read + Seek>(
         movie: &Movie,
         mut r: R,
@@ -633,10 +641,28 @@ impl RawHead {
         let top = raw_level(&mut r, &budget, &movie.top)?;
         let moov = raw_level(&mut r, &budget, &movie.moov)?;
         let mut traks = budget.vec(movie.tracks.len())?;
+        let mut trefs = budget.vec(movie.tracks.len())?;
         for t in &movie.tracks {
             traks.push((t.id, raw_level(&mut r, &budget, &t.raw)?));
+            let tref = match t.raw.tref.as_slice() {
+                [] => Vec::new(),
+                [e] => read_extent(&mut r, &budget, *e)?,
+                _ => return Err(Error::Unsupported("tref")),
+            };
+            if !tref.is_empty() {
+                let known = |n| movie.tracks.iter().any(|x| x.id == n);
+                if !tref_known(&budget, &tref, known)? {
+                    return Err(Error::Unsupported("tref id"));
+                }
+            }
+            trefs.push((t.id, tref));
         }
-        Ok(Self { top, moov, traks })
+        Ok(Self {
+            top,
+            moov,
+            traks,
+            trefs,
+        })
     }
 
     /// The `trak` children of source track `id`; empty for none.
@@ -647,6 +673,44 @@ impl RawHead {
             .map(|(_, b)| b.as_slice())
             .unwrap_or_default()
     }
+
+    /// The `tref` box of source track `id`; empty for none.
+    fn tref(&self, id: u32) -> &[u8] {
+        self.trefs
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+/// Checks the `tref` box `b` (whole, 32-bit size; each child a whole box with a 32-bit size of
+/// at least 8 and a payload of whole 32-bit ids) and tells whether every id of it that is not 0
+/// satisfies `known`.
+fn tref_known(budget: &Budget<'_>, b: &[u8], known: impl Fn(u32) -> bool) -> Result<bool, Error> {
+    const BAD: Error = Error::Malformed("tref");
+    check_box(b"tref", b, "tref")?;
+    let mut rest = b.get(8..).ok_or(BAD)?;
+    let mut all = true;
+    while !rest.is_empty() {
+        budget.check_cancel()?;
+        let size = rest
+            .first_chunk::<4>()
+            .map(|s| u32::from_be_bytes(*s))
+            .ok_or(BAD)?;
+        let size = usize::try_from(size).map_err(|_| BAD)?;
+        let child = rest.get(..size).filter(|_| size >= 8).ok_or(BAD)?;
+        let (ids, extra) = child.get(8..).ok_or(BAD)?.as_chunks::<4>();
+        if !extra.is_empty() {
+            return Err(BAD);
+        }
+        for w in ids {
+            let n = u32::from_be_bytes(*w);
+            all &= n == 0 || known(n);
+        }
+        rest = rest.get(size..).ok_or(BAD)?;
+    }
+    Ok(all)
 }
 
 /// The whole `udta`, `uuid` and `meta` (not in a `udta`) boxes of one level, in file order.
@@ -1368,7 +1432,9 @@ impl<'a, W: Write> MovieWriter<'a, W> {
     /// handler `vide` or `pict` (`"hdlr"`), an `av1C` payload shorter than 4 bytes or not
     /// starting with `0x81` (`"av1C"`), an entry width or height of 0 (`"av01"`), and a `pasp`,
     /// `mdcv`, `clli` or `amve` that is not one whole box of its type (its name), an audio track
-    /// id equal to the video's or another audio track's (`"track id"`);
+    /// id equal to the video's or another audio track's (`"track id"`), a `tref` of a written
+    /// track with an id other than 0 that is not the id of a written track (`"tref id"`), a
+    /// `tref` that is not whole (`"tref"`);
     /// [`Error::Unsupported`] `timing` for a timescale of 0 or a `start` past `i64::MAX` (video
     /// or audio); [`Error::LimitExceeded`] `Alloc`; [`Error::Cancelled`].
     pub fn new(
@@ -1429,6 +1495,14 @@ impl<'a, W: Write> MovieWriter<'a, W> {
                 data: Vec::new(),
                 at,
             });
+        }
+        if let Some(r) = spec.raw {
+            let written = |id: u32| id == track_id || audio.iter().any(|a| a.t.id == id);
+            for (id, b) in &r.trefs {
+                if !b.is_empty() && written(*id) && !tref_known(&budget, b, written)? {
+                    return Err(Error::Malformed("tref id"));
+                }
+            }
         }
         Ok(Self {
             body,
@@ -1790,6 +1864,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             for b in [&r.top, &r.moov]
                 .into_iter()
                 .chain(r.traks.iter().map(|(_, b)| b))
+                .chain(r.trefs.iter().map(|(_, b)| b))
             {
                 cap = cap.checked_add(b.len()).ok_or_else(too_big)?;
             }
@@ -1815,6 +1890,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         if !h.edits.is_empty() {
             edts(&mut o, h.edits)?;
         }
+        o.bytes(raw.map(|r| r.tref(self.track_id)).unwrap_or_default());
         let mdia = o.open(b"mdia");
         mdhd.write(&mut o, media, None)?;
         o.bytes(h.hdlr);
@@ -1895,6 +1971,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         if let Some(e) = t.edit {
             edts(o, &[e])?;
         }
+        o.bytes(self.spec.raw.map(|r| r.tref(t.id)).unwrap_or_default());
         let mdia = o.open(b"mdia");
         let media = a.next_dts.saturating_sub(t.start);
         time_box(b"mdhd", "mdhd", &t.mdhd, 4, 4)?.write(o, media, None)?;

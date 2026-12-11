@@ -1861,6 +1861,132 @@ fn empty_track_under_edit() {
     assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
 }
 
+// ---- tref ----
+
+/// A `tref` box of `children` as given (whole boxes or not).
+fn tref_raw(children: &[u8]) -> Vec<u8> {
+    bx(b"tref", children)
+}
+
+/// A `tref` with one child per (reference type, track ids).
+fn tref_box(children: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let kids: Vec<Vec<u8>> = children.iter().map(|(k, ids)| bx(k, ids)).collect();
+    tref_raw(&kids.concat())
+}
+
+/// Tracks 1 (video, one sample), 2 (`meta`, with an `edts` of one edit of 0) and 3 (`tmcd`),
+/// with `trefs[i]` (none when empty) as the last boxes of track `i + 1`.
+fn tref_source(trefs: [&[u8]; 3]) -> Vec<u8> {
+    let video = [
+        stts(&[(1, 100)]),
+        stsc(&[(1, 1, 1)]),
+        stsz(&[4]),
+        stco(&[MDAT0]),
+    ];
+    let timed = |id: u32, handler: &[u8; 4], entry: Vec<u8>| {
+        let mut t = Trak::video(id, &[]);
+        t.handler = *handler;
+        t.timescale = 600;
+        t.stbl = vec![
+            stsd_of(&[entry]),
+            stts(&[(2, 100)]),
+            stsc(&[(1, 2, 1)]),
+            stsz(&[1, 1]),
+            stco(&[MDAT0 + 8]),
+        ];
+        t.minf_extra.push(gmhd_box(false));
+        t
+    };
+    let mut v = Trak::video(1, &video);
+    let mut m = timed(2, b"meta", mebx_entry());
+    m.trak_extra.push(edts_v0(&[(0, 0)]));
+    let mut t = timed(3, b"tmcd", tmcd_entry());
+    for (trak, tref) in [&mut v, &mut m, &mut t].into_iter().zip(trefs) {
+        if !tref.is_empty() {
+            trak.trak_extra.push(tref.to_vec());
+        }
+    }
+    mp4(&moov(&[v.build(), m.build(), t.build()], &[]), 64)
+}
+
+/// `source` (as [`tref_source`]) with its raw head, its tracks `copy` (indexes) copied next to
+/// one video sample of id 1.
+fn tref_copy(source: &[u8], copy: &[usize]) -> Result<Vec<u8>, Error> {
+    let sm = parse(source);
+    let c = AtomicBool::new(false);
+    let d = Limits::default();
+    let raw = RawHead::read(&sm, Cursor::new(source), &d, &c)?;
+    let copies: Vec<CopiedTrack> = copy
+        .iter()
+        .map(|&i| copy_track(source, i).unwrap())
+        .collect();
+    let s = src(1000, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &copies;
+    sp.raw = Some(&raw);
+    let mut w = MovieWriter::new(Vec::new(), &sp, &d, &c)?;
+    w.push(1, ws(20, KEY), &[1]).unwrap();
+    let (head, body) = w.finish()?;
+    Ok(cat(&[&head, &body]))
+}
+
+/// The children of each `trak` of `moov`: type, start, end.
+fn trak_kids(f: &[u8]) -> Vec<Vec<([u8; 4], usize, usize)>> {
+    let moov = top(f).into_iter().find(|b| b.0 == *b"moov").unwrap();
+    kids_of(f, moov)
+        .into_iter()
+        .filter(|b| b.0 == *b"trak")
+        .map(|t| kids_of(f, t))
+        .collect()
+}
+
+#[test]
+fn tref_copied_before_mdia() {
+    let video = tref_box(&[(b"tmcd", words(&[3]))]);
+    let meta = tref_box(&[(b"cdsc", words(&[1]))]);
+    let source = tref_source([&video[..], &meta[..], &[]]);
+    let f = tref_copy(&source, &[1, 2]).unwrap();
+    let traks = trak_kids(&f);
+    assert_eq!(kinds_of(&traks[0]), [*b"tkhd", *b"tref", *b"mdia"]);
+    let edts = [*b"tkhd", *b"edts", *b"tref", *b"mdia"];
+    assert_eq!(kinds_of(&traks[1]), edts);
+    assert_eq!(kinds_of(&traks[2]), [*b"tkhd", *b"mdia"]);
+    assert_eq!(&f[traks[0][1].1..traks[0][1].2], &video[..]);
+    assert_eq!(&f[traks[1][2].1..traks[1][2].2], &meta[..]);
+}
+
+#[test]
+fn tref_zero_id_copied() {
+    let meta = tref_box(&[(b"cdsc", words(&[0]))]);
+    let source = tref_source([&[], &meta[..], &[]]);
+    let f = tref_copy(&source, &[1]).unwrap();
+    let traks = trak_kids(&f);
+    assert_eq!(&f[traks[1][2].1..traks[1][2].2], &meta[..]);
+}
+
+#[test]
+fn tref_errors() {
+    let err = |tref: Vec<u8>| tref_copy(&tref_source([&tref[..], &[], &[]]), &[]);
+    let one = tref_box(&[(b"cdsc", words(&[2]))]);
+    assert_eq!(err(cat(&[&one, &one])), Err(Error::Unsupported("tref")));
+    let nine = tref_box(&[(b"cdsc", words(&[9]))]);
+    assert_eq!(err(nine), Err(Error::Unsupported("tref id")));
+    let bad = Err(Error::Malformed("tref"));
+    // A child of size 0 and 1, of size 10 (the payload is not whole ids) and past the box end.
+    for size in [0, 1, 10, 100] {
+        let child = cat(&[&words(&[size]), b"cdsc", &words(&[2])]);
+        assert_eq!(err(tref_raw(&child)), bad);
+    }
+}
+
+#[test]
+fn tref_names_dropped_track() {
+    let video = tref_box(&[(b"tmcd", words(&[3]))]);
+    let source = tref_source([&video[..], &[], &[]]);
+    assert_eq!(tref_copy(&source, &[1]), Err(Error::Malformed("tref id")));
+    assert!(tref_copy(&source, &[1, 2]).is_ok());
+}
+
 #[test]
 fn audio_writer_errors() {
     let s = src(1000, 600);
