@@ -1,6 +1,6 @@
 # Limits
 
-`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `write_avif`, `MovieWriter::new` and `CopiedTrack::read` take `&Limits` and a cancel flag; the `Heif` graph accessors do not (they work on the bounded graph). Each cap has its own `Limit` variant;
+`parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of `Track`, `write_avif`, `MovieWriter::new`, `CopiedTrack::read` and `RawHead::read` take `&Limits` and a cancel flag; the `Heif` graph accessors do not (they work on the bounded graph). Each cap has its own `Limit` variant;
 exceeding it gives `Error::LimitExceeded(Limit::X)` (`Error::class()`: `limit-` plus the kebab-case
 name, for example `limit-grid-tiles`). Allocations from input sizes are charged to `max_alloc`
 before they happen (`Budget::vec`).
@@ -118,6 +118,11 @@ reads the first sample with the walk of `Track::samples`. That walk has its own 
 budget, not charged with the copies, so the call's peak can reach the copies plus one walk's
 `max_alloc`. The cancel flag is checked per `sgpd`/`sbgp` box and every 4096 `sbgp` runs. The
 result is the caller's; the writer reads it and does not charge it again.
+
+`RawHead::read` takes `&Limits` and the cancel flag: it charges every byte it copies, and the
+list of extents of each level while it reads them, to `max_alloc`, and checks the cancel flag per
+box. `finish` charges those bytes again as part of the head. `TrackAperture::read` reads only the
+parsed `Movie` and allocates nothing, so it takes neither.
 
 ## Compared with libheif
 

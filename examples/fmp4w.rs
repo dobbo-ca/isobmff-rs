@@ -245,8 +245,10 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             clli: child(&file, t, b"clli"),
             amve: child(&file, t, b"amve"),
             clap: video.clap,
+            tapt: None,
         },
         audio: &copied,
+        raw: None,
     };
     let mut w = match MovieWriter::new(Vec::new(), &spec, &limits, &cancel) {
         Ok(w) => w,

@@ -146,13 +146,16 @@
 //! written anew. The memory is one fragment plus 8 bytes per fragment, charged to `max_alloc`.
 //! [`CopiedTrack::read`] takes an `mp4a` track of the source for the writer to copy next to the
 //! video (entry, `hdlr`, `sgpd` byte for byte, `sbgp` cut per fragment, at most an offset edit);
-//! [`copy_edits`] gives the video edit list of a copy whose decode times are shifted. See
+//! [`copy_edits`] gives the video edit list of a copy whose decode times are shifted.
+//! [`RawHead::read`] takes the source `udta`, `meta` and `uuid` boxes for the writer to copy
+//! byte for byte; [`TrackAperture`] carries a QuickTime `tapt`, scaled to the copy. See
 //! `docs/fmp4-writer.md` and the example on [`MovieWriter`].
 //!
 //! # Resource limits
 //!
 //! `parse`, `read`, `item_bytes`, `metadata`, `parse_movie`, `read_movie`, the sample walks of
-//! [`Track`], [`write_avif`], [`MovieWriter::new`] and [`CopiedTrack::read`] take [`Limits`]
+//! [`Track`], [`write_avif`], [`MovieWriter::new`], [`CopiedTrack::read`] and
+//! [`RawHead::read`] take [`Limits`]
 //! and a cancel flag
 //! (`&AtomicBool`); the `Heif` graph accessors work on the already-bounded graph.
 //!
@@ -228,8 +231,8 @@ pub use movie::{
 };
 pub use movie::{ApertureDim, BoxFacts, MetaBox, MetaForm, RawBoxes, Tapt, children};
 pub use movie_write::{
-    Av1Track, CopiedTrack, EditCopy, MovieSpec, MovieWriter, TrackHeader, WriteSample, copy_edits,
-    video_flags,
+    Av1Track, CopiedTrack, EditCopy, MovieSpec, MovieWriter, RawHead, TrackAperture, TrackHeader,
+    WriteSample, copy_edits, video_flags,
 };
 pub use props::{Av1c, Axis, Clap, Colour, Hvcc, NalArray, PropValue, Property, Rect};
 pub use transform::{

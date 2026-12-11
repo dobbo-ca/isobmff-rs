@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::*;
 use isobmff::{
     Av1Track, Btrt, ChildCounts, Clap, Colr, CopiedTrack, Edit, EditCopy, Error, Extent, Limit,
-    Limits, Movie, MovieSpec, MovieWriter, Nclx, Sample, TrackHeader, WriteSample, copy_edits,
-    parse_movie, read_movie, video_flags,
+    Limits, Movie, MovieSpec, MovieWriter, Nclx, RawBoxes, RawHead, Sample, TrackAperture,
+    TrackHeader, WriteSample, copy_edits, parse_movie, read_movie, video_flags,
 };
 
 const KEY: u32 = 0x0240_0000;
@@ -75,8 +75,10 @@ fn spec<'a>(s: &'a Src, edits: &'a [Edit], start: u64) -> MovieSpec<'a> {
             clli: None,
             amve: None,
             clap: None,
+            tapt: None,
         },
         audio: &[],
+        raw: None,
     }
 }
 
@@ -1549,4 +1551,371 @@ fn write_sample_copy() {
             flags: 0x0200_0000
         }
     );
+}
+
+// ---- raw boxes and the track aperture ----
+
+fn uuid_box(tag: u8) -> Vec<u8> {
+    bx(b"uuid", &cat(&[&[0x11; 16], &[tag; 5]]))
+}
+
+fn meta_box(tag: u8) -> Vec<u8> {
+    fbx(b"meta", 0, 0, &cat(&[&hdlr(b"mdir"), &bx(b"free", &[tag])]))
+}
+
+fn udta_box(children: &[Vec<u8>]) -> Vec<u8> {
+    bx(b"udta", &children.concat())
+}
+
+/// A `clef`, `prof` or `enof`: version, flags, 16.16 width and height.
+fn aperture(kind: &[u8; 4], version: u8, flags: u32, w: u32, h: u32) -> Vec<u8> {
+    fbx(kind, version, flags, &words(&[w, h]))
+}
+
+fn tapt_box(children: &[Vec<u8>]) -> Vec<u8> {
+    bx(b"tapt", &children.concat())
+}
+
+/// A video track (id 1, `video_extra` after its `mdia`) and an AAC track (id 2, `audio_extra`
+/// after its `mdia`), a `moov` `udta` with a `meta` inside, a `moov` `meta` and `uuid`, then a
+/// top-level `uuid` and `udta` after `moov` (the `udta` ends the file).
+fn raw_source(video_extra: &[Vec<u8>], audio_extra: &[Vec<u8>]) -> Vec<u8> {
+    let mut v = Trak::video(
+        1,
+        &[
+            stts(&[(1, 100)]),
+            stsc(&[(1, 1, 1)]),
+            stsz(&[4]),
+            stco(&[MDAT0]),
+        ],
+    );
+    v.trak_extra = video_extra.to_vec();
+    let mut a = Trak::video(2, &[]);
+    a.handler = *b"soun";
+    a.timescale = 48000;
+    a.stbl = vec![
+        stsd_of(&[mp4a()]),
+        stts(&[(5, 1024), (1, 500)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+    ];
+    a.trak_extra = audio_extra.to_vec();
+    let moov = moov(
+        &[v.build(), a.build()],
+        &[
+            udta_box(&[meta_box(1), bx(b"name", b"m")]),
+            meta_box(2),
+            uuid_box(2),
+        ],
+    );
+    cat(&[
+        &mp4(&moov, 64),
+        &uuid_box(1),
+        &udta_box(&[bx(b"name", b"t")]),
+    ])
+}
+
+fn raw_default() -> Vec<u8> {
+    raw_source(
+        &[udta_box(&[bx(b"name", b"v")]), uuid_box(4)],
+        &[udta_box(&[bx(b"name", b"a")]), uuid_box(3)],
+    )
+}
+
+/// `source` copied with its raw boxes and the audio track: a fragment of the video sample
+/// `[1, 2]` and three audio samples, then one of `[3]` and the other three.
+fn raw_copy(source: &[u8], tapt: Option<TrackAperture>) -> (Vec<u8>, usize) {
+    let sm = parse(source);
+    let c = AtomicBool::new(false);
+    let d = Limits::default();
+    let raw = RawHead::read(&sm, Cursor::new(source), &d, &c).unwrap();
+    let audio = [copy_track(source, 1).unwrap()];
+    let ss: Vec<Sample> = sm.tracks[1]
+        .samples(Cursor::new(source), &d, &c)
+        .map(Result::unwrap)
+        .collect();
+    let s = src(1000, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &audio;
+    sp.raw = Some(&raw);
+    sp.video.tapt = tapt;
+    let mut w = MovieWriter::new(Vec::new(), &sp, &d, &c).unwrap();
+    w.push(1, ws(20, KEY), &[1, 2]).unwrap();
+    push_audio(&mut w, source, &ss[..3]);
+    w.cut().unwrap();
+    w.push(1, ws(20, KEY), &[3]).unwrap();
+    push_audio(&mut w, source, &ss[3..]);
+    let (head, body) = w.finish().unwrap();
+    (cat(&[&head, &body]), head.len())
+}
+
+/// The raw boxes of one level as the reader lists them: type, inside a `udta`, bytes.
+fn raw_list(f: &[u8], r: &RawBoxes) -> Vec<(&'static str, bool, Vec<u8>)> {
+    let mut v = Vec::new();
+    for e in &r.udta {
+        v.push(("udta", false, bytes(f, *e).to_vec()));
+    }
+    for m in &r.meta {
+        v.push(("meta", m.in_udta, bytes(f, m.whole).to_vec()));
+    }
+    for e in &r.uuid {
+        v.push(("uuid", false, bytes(f, *e).to_vec()));
+    }
+    v
+}
+
+/// The boxes in `f[start..end]`: type, start, end.
+fn kids(f: &[u8], start: usize, end: usize) -> Vec<([u8; 4], usize, usize)> {
+    let mut v = Vec::new();
+    let mut at = start;
+    while at < end {
+        let next = at + u32_at(f, at) as usize;
+        v.push((f[at + 4..at + 8].try_into().unwrap(), at, next));
+        at = next;
+    }
+    assert_eq!(at, end);
+    v
+}
+
+fn kinds_of(v: &[([u8; 4], usize, usize)]) -> Vec<[u8; 4]> {
+    v.iter().map(|(k, _, _)| *k).collect()
+}
+
+/// The children of the box at `(start, end)` (a plain box: 8-byte header).
+fn kids_of(f: &[u8], b: ([u8; 4], usize, usize)) -> Vec<([u8; 4], usize, usize)> {
+    kids(f, b.1 + 8, b.2)
+}
+
+#[test]
+fn raw_boxes_copied_in_place() {
+    let source = raw_default();
+    let sm = parse(&source);
+    let (f, head_len) = raw_copy(&source, None);
+    let m = parse(&f);
+
+    // Every raw box, by path, byte for byte; the meta inside the moov udta is listed once.
+    let levels = [
+        (&sm.top, &m.top, (1, 0, 1)),
+        (&sm.moov, &m.moov, (1, 2, 1)),
+        (
+            &sm.track(1).unwrap().raw,
+            &m.track(1).unwrap().raw,
+            (1, 0, 1),
+        ),
+        (
+            &sm.track(2).unwrap().raw,
+            &m.track(2).unwrap().raw,
+            (1, 0, 1),
+        ),
+    ];
+    for (a, b, (udta, meta, uuid)) in levels {
+        assert_eq!(
+            (a.udta.len(), a.meta.len(), a.uuid.len()),
+            (udta, meta, uuid)
+        );
+        assert_eq!(raw_list(&f, b), raw_list(&source, a));
+    }
+    let in_udta: Vec<bool> = m.moov.meta.iter().map(|x| x.in_udta).collect();
+    assert_eq!(in_udta, [true, false]);
+    let udta = m.moov.udta[0];
+    let inner = m.moov.meta[0].whole;
+    assert!(inner.offset > udta.offset && inner.end() < udta.end());
+
+    // Places: top level between ftyp and moov, moov level after mvex, trak level after mdia.
+    let t = kids(&f, 0, f.len());
+    assert_eq!(
+        kinds_of(&t),
+        [
+            *b"ftyp", *b"uuid", *b"udta", *b"moov", *b"sidx", *b"moof", *b"mdat", *b"moof",
+            *b"mdat"
+        ]
+    );
+    let moov = kids_of(&f, t[3]);
+    assert_eq!(
+        kinds_of(&moov),
+        [
+            *b"mvhd", *b"trak", *b"trak", *b"mvex", *b"udta", *b"meta", *b"uuid"
+        ]
+    );
+    for trak in [moov[1], moov[2]] {
+        assert_eq!(
+            kinds_of(&kids_of(&f, trak)),
+            [*b"tkhd", *b"mdia", *b"udta", *b"uuid"]
+        );
+    }
+
+    // The offsets after the added bytes: sidx ends the head and covers the body, the samples
+    // read back.
+    let x = sidx_of(&m, &f, head_len);
+    assert_eq!(x.first_offset, 0);
+    let covered: usize = x.refs.iter().map(|r| r.0 as usize).sum();
+    assert_eq!(head_len + covered, f.len());
+    assert_eq!(t[5].1, head_len);
+    let v: Vec<&[u8]> = samples(&m, &f).iter().map(|s| bytes(&f, s.range)).collect();
+    assert_eq!(v, [&[1u8, 2][..], &[3u8][..]]);
+    let c = AtomicBool::new(false);
+    let d = Limits::default();
+    let read = |mm: &Movie, ff: &[u8]| -> Vec<Vec<u8>> {
+        mm.track(2)
+            .unwrap()
+            .samples(Cursor::new(ff), &d, &c)
+            .map(|s| bytes(ff, s.unwrap().range).to_vec())
+            .collect()
+    };
+    assert_eq!(read(&m, &f), read(&sm, &source));
+    assert_eq!(read(&m, &f).len(), 6);
+}
+
+#[test]
+fn raw_head_errors_limits_cancel() {
+    let source = raw_default();
+    let sm = parse(&source);
+    let c = AtomicBool::new(false);
+    let d = Limits::default();
+    // The top-level udta ends the file: one byte less puts it past the end.
+    let short = &source[..source.len() - 1];
+    assert_eq!(
+        RawHead::read(&sm, Cursor::new(short), &d, &c),
+        Err(Error::Truncated)
+    );
+    // max_alloc: every copied byte is charged.
+    let levels = [&sm.top, &sm.moov, &sm.tracks[0].raw, &sm.tracks[1].raw];
+    let total: usize = levels
+        .iter()
+        .flat_map(|r| raw_list(&source, r))
+        .filter(|(_, in_udta, _)| !in_udta)
+        .map(|(_, _, b)| b.len())
+        .sum();
+    let tight = Limits {
+        max_alloc: total - 1,
+        ..Limits::default()
+    };
+    assert_eq!(
+        RawHead::read(&sm, Cursor::new(&source[..]), &tight, &c),
+        Err(Error::LimitExceeded(Limit::Alloc))
+    );
+    assert!(RawHead::read(&sm, Cursor::new(&source[..]), &d, &c).is_ok());
+    c.store(true, Ordering::Relaxed);
+    assert_eq!(
+        RawHead::read(&sm, Cursor::new(&source[..]), &d, &c),
+        Err(Error::Cancelled)
+    );
+}
+
+#[test]
+fn raw_box_of_size_0_gets_its_size() {
+    // The top-level udta ends the source; with size 0 it runs to the end of the file. Before
+    // moov in the copy it carries its real size.
+    let mut source = raw_default();
+    let tail = udta_box(&[bx(b"name", b"t")]);
+    let at = source.len() - tail.len();
+    assert_eq!(source[at..], tail[..]);
+    source[at..at + 4].fill(0);
+    let (f, _) = raw_copy(&source, None);
+    let m = parse(&f);
+    assert_eq!(raw_list(&f, &m.top)[0], ("udta", false, tail));
+    assert_eq!(kinds_of(&kids(&f, 0, f.len()))[3], *b"moov");
+}
+
+/// The `tapt` of track 1 of a source with `tapt` boxes after the video `mdia`.
+fn aperture_of(video_extra: &[Vec<u8>]) -> Result<Option<TrackAperture>, Error> {
+    let f = raw_source(video_extra, &[]);
+    TrackAperture::read(parse(&f).track(1).unwrap())
+}
+
+/// The `tapt` of the video track of a copy of a source with `tapt`, scaled from 1920x1080 to
+/// `new`: the whole box read back, and the children of the written `trak`.
+fn tapt_copy(tapt: &[u8], new: (u32, u32)) -> (Vec<u8>, Vec<[u8; 4]>) {
+    let source = raw_source(&[tapt.to_vec()], &[]);
+    let t = TrackAperture::read(parse(&source).track(1).unwrap())
+        .unwrap()
+        .unwrap()
+        .scaled((1920, 1080), new)
+        .unwrap();
+    let (f, _) = raw_copy(&source, Some(t));
+    let m = parse(&f);
+    let raw = &m.track(1).unwrap().raw;
+    assert_eq!(raw.tapt.len(), 1);
+    let top = kids(&f, 0, f.len());
+    let moov = kids_of(&f, *top.iter().find(|k| k.0 == *b"moov").unwrap());
+    (
+        bytes(&f, raw.tapt[0].whole).to_vec(),
+        kinds_of(&kids_of(&f, moov[1])),
+    )
+}
+
+#[test]
+fn tapt_unscaled_and_scaled() {
+    // In source order (enof first), each child with its version and flags.
+    let src_tapt = |w: [u32; 3], h: [u32; 3]| {
+        tapt_box(&[
+            aperture(b"enof", 1, 5, w[0], h[0]),
+            aperture(b"clef", 0, 0, w[1], h[1]),
+            aperture(b"prof", 0, 2, w[2], h[2]),
+        ])
+    };
+    // enof 3 x 1 (in 1/65536), clef 1920.0 x 1080.0, prof 1916.0 x 1080.0.
+    let source = src_tapt([3, 1920 << 16, 1916 << 16], [1, 1080 << 16, 1080 << 16]);
+
+    // Unscaled: the source box byte for byte, right after tkhd.
+    let (b, trak) = tapt_copy(&source, (1920, 1080));
+    assert_eq!(b, source);
+    assert_eq!(trak, [*b"tkhd", *b"tapt", *b"mdia"]);
+
+    // 1920x1080 -> 1280x720, v' = (2 * v * new + src) / (2 * src):
+    // enof w (2*3*1280 + 1920) / 3840 = 9600 / 3840 = 2 (exactly 2.0),
+    //      h (2*1*720 + 1080) / 2160 = 2520 / 2160 = 1 (0.667 rounded);
+    // clef 1920.0 x 1080.0 -> 1280.0 x 720.0;
+    // prof w 1916.0 = 0x077C0000 = 125566976: (2*125566976*1280 + 1920) / 3840
+    //      = 321451460480 / 3840 = 83711317 (83711317.33 rounded) = 0x04FD5555, 1277.333.
+    let (b, _) = tapt_copy(&source, (1280, 720));
+    assert_eq!(
+        b,
+        src_tapt([2, 1280 << 16, 0x04FD_5555], [1, 720 << 16, 720 << 16])
+    );
+
+    // 1920x1080 -> 960x540, halves: enof w (2*3*960 + 1920) / 3840 = 7680 / 3840 = 2 (1.5 up),
+    // h (2*1*540 + 1080) / 2160 = 1 (0.5 up); clef 960.0 x 540.0; prof 958.0 x 540.0.
+    let (b, _) = tapt_copy(&source, (960, 540));
+    assert_eq!(
+        b,
+        src_tapt([2, 960 << 16, 958 << 16], [1, 540 << 16, 540 << 16])
+    );
+}
+
+#[test]
+fn tapt_errors() {
+    let no = Err(Error::Unsupported("tapt"));
+    let bad = Err(Error::Malformed("tapt"));
+    let clef = aperture(b"clef", 0, 0, 64 << 16, 48 << 16);
+    assert_eq!(aperture_of(&[]), Ok(None));
+    assert!(matches!(
+        aperture_of(&[tapt_box(std::slice::from_ref(&clef))]),
+        Ok(Some(_))
+    ));
+    // Another child, a child twice, two tapt boxes.
+    let other = aperture(b"wxyz", 0, 0, 1, 1);
+    assert_eq!(aperture_of(&[tapt_box(&[clef.clone(), other])]), no);
+    assert_eq!(aperture_of(&[tapt_box(&[clef.clone(), clef.clone()])]), no);
+    let one = tapt_box(std::slice::from_ref(&clef));
+    assert_eq!(aperture_of(&[one.clone(), one.clone()]), no);
+    // A child of 24 or 16 bytes; a tapt with a 64-bit size.
+    let long = fbx(b"clef", 0, 0, &words(&[1, 1, 0]));
+    assert_eq!(aperture_of(&[tapt_box(&[long])]), bad);
+    let short = fbx(b"clef", 0, 0, &words(&[1]));
+    assert_eq!(aperture_of(&[tapt_box(&[short])]), bad);
+    assert_eq!(aperture_of(&[wrap(b"tapt", &clef, Style::Large)]), bad);
+    // Under the audio track: both readers refuse it.
+    let f = raw_source(&[], std::slice::from_ref(&one));
+    let m = parse(&f);
+    assert_eq!(TrackAperture::read(m.track(2).unwrap()), no);
+    assert_eq!(copy_track(&f, 1), Err(Error::Unsupported("tapt")));
+    // Scaling: a source size of 0, a result past u32.
+    let t = aperture_of(&[one]).unwrap().unwrap();
+    let no_scale = Err(Error::Unsupported("tapt"));
+    assert_eq!(t.scaled((0, 48), (64, 48)), no_scale);
+    // 64.0 x 2048 = 2^33 / 65536 past u32; x 512 = 2^31 fits.
+    assert_eq!(t.scaled((64, 48), (64 * 2048, 48)), no_scale);
+    assert!(t.scaled((64, 48), (64 * 512, 48)).is_ok());
 }
