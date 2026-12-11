@@ -558,7 +558,7 @@ fn durations_and_versions() {
     assert_eq!(f[find(&f, b"elst") + 8], 0);
     let mehd = find(&f, b"mehd");
     assert_eq!((f[mehd + 8], u32_at(&f, mehd + 12)), (0, 16));
-    // The empty edit of 7 ticks at 1000 is floor(7 * 600 / 1000) = 4 at 600.
+    // The empty edit of 7 ticks at 1000 is 4.2 at 600, rounded half up to 4.
     assert_eq!(sidx_of(&m, &f, head_len).ept, 4);
 
     // elst version 1 for a duration past 32 bits, or a media_time past i32.
@@ -596,6 +596,30 @@ fn durations_and_versions() {
         (f[mehd + 8], u64_at(&f, mehd + 12)),
         (1, u64::from(u32::MAX))
     );
+}
+
+#[test]
+fn video_lead_as_empty_edit() {
+    // A copy of a source with a lead: [empty 26, edit 100 with media_time 10] at mvhd 1000, ts
+    // 600, the first sample at cts 20. The empty edit is written as it is (no shift of the
+    // media), tkhd = 26 + 100, and the sidx EPT = (20 - 10) + 26 * 600 / 1000 (15.6, half up
+    // 16) = 26.
+    let s = src(1000, 600);
+    let edits = [edit(26, -1), edit(100, 10)];
+    let (f, head_len) = file(&spec(&s, &edits, 20), &[S(20, KEY, vec![1])]);
+    let m = parse(&f);
+    let t = &m.tracks[0];
+    assert_eq!(t.edits, edits);
+    let e = find(&f, b"elst");
+    assert_eq!((f[e + 8], u32_at(&f, e + 12)), (0, 2));
+    assert_eq!(
+        [16, 20, 24, 28, 32].map(|i| u32_at(&f, e + i)),
+        [26, u32::MAX, 0x0001_0000, 100, 10]
+    );
+    assert_eq!(u32_at(&f, t.tkhd.offset as usize + 20), 126);
+    assert_eq!(m.duration, 126);
+    assert_eq!(samples(&m, &f)[0].dts, 20);
+    assert_eq!(sidx_of(&m, &f, head_len).ept, 26);
 }
 
 #[test]
@@ -993,41 +1017,38 @@ fn copy_edits_vectors() {
         copy_edits(&[], 20, 10, 61, 600, 1000).unwrap().edits,
         [edit(102, 10)]
     );
-    // The vector with an empty edit E = 26 at mvhd 1000, ts 600: no empty edit in the copy, a
-    // start shift E' = (2 * 26 * 600 + 1000) / 2000 = 16 (15.6 rounded) on top of S = 10; the
-    // edit gets media_time + S and runs E longer, to the source's end.
-    let c = copy_edits(&[empty_edit(26), edit(50, 0)], 20, 10, 60, 600, 1000).unwrap();
-    assert_eq!(c.shift, 26);
-    assert_eq!(c.edits, [edit(76, 10)]);
+    // The vector with an empty edit E = 26 at mvhd 1000, ts 600: the copy keeps the empty edit
+    // and the media is not shifted by it: shift S = 10, the edit gets media_time + S and keeps
+    // the source's 100.
+    let c = copy_edits(&[empty_edit(26), edit(100, 0)], 20, 10, 60, 600, 1000).unwrap();
+    assert_eq!(c.shift, 10);
+    assert_eq!(c.edits, [empty_edit(26), edit(100, 10)]);
     // dts = q - delta + shift in decode order, cts = pts + shift.
     let (q, r) = ([10u64, 20, 30, 40, 50], [10u64, 50, 30, 20, 40]);
     let dts: Vec<u64> = q.iter().map(|p| p + c.shift - 20).collect();
     let cts: Vec<u64> = r.iter().map(|p| p + c.shift).collect();
-    assert_eq!(dts, [16, 26, 36, 46, 56]);
-    assert_eq!(cts, [36, 76, 56, 46, 66]);
-    // E = 25 is exactly 15; E = 5 at mvhd 1000, ts 100 is 0.5, rounded half up to 1.
-    let shift = |e, ts, mvhd_ts| {
-        copy_edits(&[empty_edit(e), edit(50, 0)], 0, 0, 60, ts, mvhd_ts)
-            .unwrap()
-            .shift
-    };
-    assert_eq!(shift(25, 600, 1000), 15);
-    assert_eq!(shift(5, 100, 1000), 1);
+    assert_eq!(dts, [0, 10, 20, 30, 40]);
+    assert_eq!(cts, [20, 60, 40, 30, 50]);
     // Source media_time 5 and S = 0: the copy's edit list is the source's.
     let c = copy_edits(&[edit(50, 5)], 0, 10, 60, 600, 600).unwrap();
     assert_eq!(c.shift, 0);
     assert_eq!(c.edits, [edit(50, 5)]);
-    // An empty edit of 7 at mvhd 1000 is 4.2 at 600: shift 4, no empty edit, edit 7 longer.
+    // An empty edit of 7 is kept as it is, before the edit: no shift.
     let c = copy_edits(&[empty_edit(7), edit(50, 0)], 0, 10, 60, 600, 1000).unwrap();
-    assert_eq!(c.shift, 4);
-    assert_eq!(c.edits, [edit(57, 0)]);
+    assert_eq!(c.shift, 0);
+    assert_eq!(c.edits, [empty_edit(7), edit(50, 0)]);
     // A segment_duration of 0 (to the end of the media) stays 0.
     let c = copy_edits(&[empty_edit(7), edit(0, 0)], 0, 10, 60, 600, 1000).unwrap();
-    assert_eq!(c.edits, [edit(0, 0)]);
-    // The empty-edit vector with media_time 5: E' = 16 > 0 is Unsupported; with E = 0 (no
-    // shift) the edit is copied with media_time 5 + S = 15.
+    assert_eq!(c.edits, [empty_edit(7), edit(0, 0)]);
+    // The empty-edit vector with media_time 5: E > 0 is Unsupported, even where E rounds to 0
+    // media ticks; with E = 0 the empty edit is not written and the edit is copied with
+    // media_time 5 + S = 15.
     assert_eq!(
         copy_edits(&[empty_edit(26), edit(50, 5)], 20, 10, 60, 600, 1000),
+        Err(Error::Unsupported("timing: empty edit with media_time"))
+    );
+    assert_eq!(
+        copy_edits(&[empty_edit(1), edit(50, 5)], 20, 10, 60, 1, 1000),
         Err(Error::Unsupported("timing: empty edit with media_time"))
     );
     let c = copy_edits(&[empty_edit(0), edit(50, 5)], 20, 10, 60, 600, 1000).unwrap();
@@ -1084,11 +1105,6 @@ fn copy_edits_unsupported() {
     );
     assert_eq!(copy_edits(&[edit(1, i64::MAX)], 1, 0, 10, 600, 600), timing);
     assert_eq!(copy_edits(&[], 1, 0, i128::from(u64::MAX), 1, 2), timing);
-    // E' past u64, and S + E' past u64.
-    let big = [empty_edit(u64::MAX), edit(1, 0)];
-    assert_eq!(copy_edits(&big, 0, 0, 10, 2, 1), timing);
-    let max = [empty_edit(u64::MAX), edit(0, 0)];
-    assert_eq!(copy_edits(&max, 1, 0, 10, 1, 1), timing);
 }
 
 // ---- AAC track copy ----
@@ -1246,11 +1262,10 @@ fn aac_round_trip() {
         (a.id, a.handler.0, a.timescale, a.duration),
         (2, *b"soun", 48000, 5 * 1024 + 500)
     );
-    // The empty edit (100 at mvhd 1000) becomes a lead of 4800 ticks at 48 kHz; the rate-1 edit
-    // becomes the offset edit (media_time 0) of 100 + 118 ticks, which is the tkhd duration,
-    // longer than the video (60 ticks at 600 = 100).
+    // The copy keeps the source's empty edit (100 at mvhd 1000) and its rate-1 edit (118); the
+    // tkhd duration is their sum, 218, longer than the video (60 ticks at 600 = 100).
     assert_eq!(st.edits, [edit(100, -1), edit(118, 0)]);
-    assert_eq!(a.edits, [edit(218, 0)]);
+    assert_eq!(a.edits, [edit(100, -1), edit(118, 0)]);
     assert_eq!(m.duration, 218);
     assert_eq!(&f[find(&f, b"mehd") + 12..][..4], &218u32.to_be_bytes());
     // Entry and hdlr as in the source.
@@ -1269,7 +1284,7 @@ fn aac_round_trip() {
     assert!(head_boxes.contains(&(*b"smhd", fbx(b"smhd", 0, 0, &[0; 4]))));
     let trex = fbx(b"trex", 0, 0, &words(&[2, 1, 0, 0, 0]));
     assert!(f.windows(trex.len()).any(|w| w == trex));
-    // Samples: bytes, decode times (the lead added), durations (the last included), flags.
+    // Samples: bytes, decode times (the source's), durations (the last included), flags.
     let c = AtomicBool::new(false);
     let got: Vec<Sample> = a
         .samples(Cursor::new(&f[..]), &Limits::default(), &c)
@@ -1279,7 +1294,7 @@ fn aac_round_trip() {
     for (g, s) in got.iter().zip(&ss) {
         assert_eq!(
             (g.dts, g.duration, g.cto, g.sync, g.flags),
-            (s.dts + 4800, s.duration, 0, true, Some(0))
+            (s.dts, s.duration, 0, true, Some(0))
         );
         assert_eq!(bytes(&f, g.range), bytes(&source, s.range));
     }
@@ -1330,7 +1345,7 @@ fn aac_traf_layout() {
         b"traf",
         &cat(&[
             &fbx(b"tfhd", 0, 0x02_0000, &words(&[2])),
-            &fbx(b"tfdt", 1, 0, &(4800u64 + 1024).to_be_bytes()),
+            &fbx(b"tfdt", 1, 0, &1024u64.to_be_bytes()),
             &fbx(
                 b"trun",
                 0,
@@ -1919,17 +1934,17 @@ fn edit_rounded_up_accepted() {
 fn empty_edit_added() {
     let source = timed_source(true, 600, 600, &[(2, 600)], &[(100, -1), (1200, 0)]);
     let (f, m) = timed_copy(&source);
-    assert_eq!(m.tracks[1].edits, [edit(1300, 0)]);
+    assert_eq!(m.tracks[1].edits, [edit(100, -1), edit(1200, 0)]);
     assert_eq!(tkhd_duration(&f, 1), 1300);
     assert_eq!(m.duration, 1300);
-    // The lead of 100 ticks is in the decode times.
+    // The lead of 100 ticks is the empty edit, not in the decode times.
     let c = AtomicBool::new(false);
     let first = m.tracks[1]
         .samples(Cursor::new(&f[..]), &Limits::default(), &c)
         .next()
         .unwrap()
         .unwrap();
-    assert_eq!(first.dts, 100);
+    assert_eq!(first.dts, 0);
 }
 
 #[test]

@@ -59,40 +59,37 @@ const NOT_COPIED: [&str; 8] = [
 ];
 const TIMING: Error = Error::Unsupported("timing");
 const BITRATE: Error = Error::Unsupported("bitrate");
-/// A source empty edit (a start shift of more than 0 ticks) before an edit with `media_time`
-/// above 0: the shift would present the media the source hides before `media_time`.
+/// A source empty edit of more than 0 ticks before an edit with `media_time` above 0: the copy
+/// would carry that shape, and it is not shown in sync by every player.
 const EMPTY_WITH_MEDIA_TIME: Error = Error::Unsupported("timing: empty edit with media_time");
 
 /// The edit list of a copy whose times are shifted, from [`copy_edits`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditCopy {
-    /// The shift `S + E'` that the caller adds to every time of the copy: its composition times
-    /// are the source's plus `S + E'` and the decode time of its `i`-th sample in decode order is
-    /// `q[i] - delta + S + E'`, with `q` the kept presentation times in ascending order (the
-    /// first one is [`TrackHeader::start`]). `S` keeps the first decode time from going negative; `E'` is
-    /// the source empty edit, which the copy does not carry, in the media timescale.
+    /// The shift `S` that the caller adds to every time of the copy: its composition times are
+    /// the source's plus `S` and the decode time of its `i`-th sample in decode order is
+    /// `q[i] - delta + S`, with `q` the kept presentation times in ascending order (the first one
+    /// is [`TrackHeader::start`]). `S` keeps the first decode time from going negative. A source
+    /// empty edit does not shift the media: the copy carries it as an empty edit.
     pub shift: u64,
-    /// The copy's edit list: empty or one edit, never an empty edit.
+    /// The copy's edit list: empty, one edit, or an empty edit followed by one edit.
     pub edits: Vec<Edit>,
 }
 
-/// The edit list of a copy whose `i`-th decode time in decode order is `q[i] - delta + S + E'`,
+/// The edit list of a copy whose `i`-th decode time in decode order is `q[i] - delta + S`,
 /// with `q` the kept presentation times in ascending order (ISO/IEC 14496-12 8.6.6):
 /// `S = max(0, delta - p0)`, with `delta` the reorder delay of the copy, `p0` the first
 /// presentation time and `p_end` the end of the presentation, all in the media timescale `ts`.
-/// The copy never has an empty edit (`media_time` -1), which some players ignore in a
-/// progressive file.
 ///
-/// - A source edit list `[edit]` or `[empty, edit]`: an empty edit of `E` ticks of `mvhd_ts`
-///   becomes the start shift `E' = (2 * E * ts + mvhd_ts) / (2 * mvhd_ts)` (`E * ts / mvhd_ts`
-///   rounded half up, 0 without an empty edit); the other edit gets `media_time + S` and
-///   `segment_duration + E` (0 stays 0), so the copy's presentation ends where the source's
-///   does. `E' > 0` with a `media_time` above 0 is `Unsupported("timing: empty edit with
-///   media_time")`: the shift would present media that the source hides.
+/// - A source edit list `[edit]` or `[empty, edit]`: the other edit gets `media_time + S`; an
+///   empty edit of `E > 0` ticks of `mvhd_ts` is kept in front of it, unchanged (rate 1), and
+///   the edit keeps the source `segment_duration` (0 stays 0). An empty edit of 0 ticks is not
+///   written. `E > 0` with a `media_time` above 0 is `Unsupported("timing: empty edit with
+///   media_time")`.
 /// - No source edit list: no edit when `S = 0`; else one edit with `media_time = S` and
 ///   `segment_duration = ceil(p_end * mvhd_ts / ts)`, so the presentation runs from 0 to `p_end`.
 ///
-/// [`EditCopy::shift`] is `S + E'`.
+/// [`EditCopy::shift`] is `S`.
 ///
 /// ```
 /// use isobmff::{Edit, copy_edits};
@@ -102,12 +99,12 @@ pub struct EditCopy {
 /// assert_eq!(c.shift, 10);
 /// let one = Edit { segment_duration: 60, media_time: 10, rate_integer: 1, rate_fraction: 0 };
 /// assert_eq!(c.edits, [one]);
-/// // An empty edit of 26 at mvhd 1000 is E' = 15.6, rounded to 16, at ts 600: shift 10 + 16.
+/// // An empty edit of 26 at mvhd 1000 stays an empty edit; the other edit gets `media_time` 10.
 /// let empty = Edit { segment_duration: 26, media_time: -1, ..one };
-/// // The edit runs 26 longer, to the source's end.
-/// let c = copy_edits(&[empty, Edit { media_time: 0, ..one }], 20, 10, 60, 600, 1000)?;
-/// assert_eq!(c.shift, 26);
-/// assert_eq!(c.edits, [Edit { segment_duration: 86, ..one }]);
+/// let src = Edit { segment_duration: 100, media_time: 0, ..one };
+/// let c = copy_edits(&[empty, src], 20, 10, 60, 600, 1000)?;
+/// assert_eq!(c.shift, 10);
+/// assert_eq!(c.edits, [empty, Edit { segment_duration: 100, ..one }]);
 /// # Ok::<(), isobmff::Error>(())
 /// ```
 ///
@@ -118,7 +115,7 @@ pub struct EditCopy {
 /// below -1) or a
 /// `media_rate` other than 1; `"timing"` for a timescale of 0, no source edit list and
 /// `p_end <= 0` (nothing is presented), or a result that does not fit (`S` or `media_time` past
-/// `i64`, `segment_duration`, `E'` or `S + E'` past `u64`).
+/// `i64`, `segment_duration` past `u64`).
 pub fn copy_edits(
     source: &[Edit],
     delta: i128,
@@ -134,7 +131,6 @@ pub fn copy_edits(
     let media_shift = i64::try_from(shift).map_err(|_| TIMING)?;
     let rate1 = |e: &Edit| e.rate_integer == 1 && e.rate_fraction == 0;
     let mut edits = Vec::new();
-    let mut lead = 0;
     match source {
         [] => {
             if p_end <= 0 {
@@ -162,21 +158,15 @@ pub fn copy_edits(
                 && last.media_time >= 0
                 && source.iter().all(rate1) =>
         {
-            let mut segment_duration = last.segment_duration;
-            if let [e] = empty {
-                lead = half_up(e.segment_duration, ts, mvhd_ts)?;
-                if lead > 0 && last.media_time > 0 {
+            if let [e] = empty
+                && e.segment_duration > 0
+            {
+                if last.media_time > 0 {
                     return Err(EMPTY_WITH_MEDIA_TIME);
                 }
-                // The source presents the edit from E to E + duration; the copy from 0.
-                if segment_duration > 0 {
-                    segment_duration = segment_duration
-                        .checked_add(e.segment_duration)
-                        .ok_or(TIMING)?;
-                }
+                edits.push(*e);
             }
             edits.push(Edit {
-                segment_duration,
                 media_time: last.media_time.checked_add(media_shift).ok_or(TIMING)?,
                 ..*last
             });
@@ -184,25 +174,9 @@ pub fn copy_edits(
         _ => return Err(Error::Unsupported("edit list")),
     }
     Ok(EditCopy {
-        shift: u64::try_from(shift)
-            .ok()
-            .and_then(|s| s.checked_add(lead))
-            .ok_or(TIMING)?,
+        shift: u64::try_from(shift).map_err(|_| TIMING)?,
         edits,
     })
-}
-
-/// `d` ticks of the `mvhd` timescale in the track timescale `ts`, rounded half up:
-/// `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)`.
-fn half_up(d: u64, ts: u32, mvhd_ts: u32) -> Result<u64, Error> {
-    let mvhd_ts = u128::from(mvhd_ts);
-    u128::from(d)
-        .checked_mul(u128::from(ts))
-        .and_then(|n| n.checked_mul(2))
-        .and_then(|n| n.checked_add(mvhd_ts))
-        .and_then(|n| n.checked_div(mvhd_ts.checked_mul(2)?))
-        .and_then(|n| u64::try_from(n).ok())
-        .ok_or(TIMING)
 }
 
 /// One `sbgp` of the source `stbl`: `grouping_type`, `grouping_type_parameter` (version 1) and
@@ -237,7 +211,7 @@ pub struct CopiedTrack {
     entry: Vec<u8>,
     sgpd: Vec<u8>,
     groups: Vec<Group>,
-    edit: Option<Edit>,
+    edits: Vec<Edit>,
     start: u64,
 }
 
@@ -248,12 +222,11 @@ impl CopiedTrack {
     /// `sgpd` and `sbgp` boxes of `stbl` and the table entries of every sample (O(samples),
     /// cancel checked). Limits: `max_alloc` (every copy; the sample walk has its own), cancel.
     ///
-    /// The copy's edit list is at most one offset edit: rate 1, the source `media_time`. A source
-    /// empty edit is not copied: its duration, in the track timescale rounded half up, is added
-    /// to every decode time instead. The edit keeps the source length: `segment_duration` is the
-    /// source edit's plus the source empty edit's (0 stays 0), and a source edit that is longer
-    /// than its media (the media ends at least one `mvhd` tick before the edit) is
-    /// `"edit list"`.
+    /// The copy's edit list is the source's: one offset edit (rate 1, the source `media_time`),
+    /// preceded by the source empty edit when it has one of more than 0 ticks. The media is not
+    /// shifted: the first decode time is the source's. The offset edit keeps the source
+    /// `segment_duration` (0 stays 0), and a source edit that is longer than its media (the
+    /// media ends at least one `mvhd` tick before the edit) is `"edit list"`.
     ///
     /// A track may hold only these boxes besides the ones it is rebuilt from: exactly one of
     /// `gmhd`, `nmhd` and `sthd` in a `meta` or `tmcd` track, at most one `smhd` in an audio
@@ -283,9 +256,8 @@ impl CopiedTrack {
     /// `"group index"` for an `sbgp` `group_description_index` above 0xFFFF; `"edit list"` for
     /// a source edit list other than none, one edit or an empty edit and one edit, all of rate 1
     /// with a last `media_time` of 0 or more, or an edit longer than its media; `"timing"` for an
-    /// `mdhd` timescale of 0, an `mvhd` timescale of 0 (with or without an edit list), a lead past
-    /// `u64`, a `segment_duration` that does not fit, a decode end past `u64` or a decode time
-    /// below 0.
+    /// `mdhd` timescale of 0, an `mvhd` timescale of 0 (with or without an edit list), a decode end
+    /// past `u64` or a decode time below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
     /// `"mp4a"` for an entry that is not one whole box, `"smhd"` for an `smhd` that is not one
     /// whole box of 16 bytes, `"sbgp"` for an `sbgp` that is not one
@@ -416,8 +388,8 @@ impl CopiedTrack {
             end = dts.checked_add(u64::from(s.duration)).ok_or(TIMING)?;
             start = start.or(Some(dts));
         }
-        let (edit, lead) = track_edit(&track.edits, track.timescale, movie.timescale, end)?;
-        let start = start.unwrap_or(0).checked_add(lead).ok_or(TIMING)?;
+        let edits = track_edit(&track.edits, track.timescale, movie.timescale, end)?;
+        let start = start.unwrap_or(0);
         Ok(Self {
             id: track.id,
             tkhd,
@@ -428,7 +400,7 @@ impl CopiedTrack {
             entry,
             sgpd,
             groups,
-            edit,
+            edits,
             start,
         })
     }
@@ -440,59 +412,48 @@ impl CopiedTrack {
     }
 }
 
-/// The edit of a copied track and the lead added to its decode times, from the source edit list
-/// in the `mvhd` timescale `mvhd_ts`: a copy carries at most one offset edit (rate 1, the source
-/// `media_time`) and no empty edit; a source empty edit of `d` becomes a lead of
-/// `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)` ticks of the track timescale `ts` (`d * ts /
-/// mvhd_ts` rounded half up, as [`copy_edits`] does for video).
+/// The edit list of a copied track, from the source edit list in the `mvhd` timescale `mvhd_ts`:
+/// a copy carries the source's one offset edit (rate 1, the source `media_time`), preceded by
+/// the source empty edit when it has one of more than 0 ticks, unchanged. At most two edits;
+/// none for a source without an edit list. The decode times are not shifted.
 ///
-/// The edit keeps the source length. A source `segment_duration` `seg` of 0 stays 0; else the
-/// media from `media_time` to `end`, the decode end of the last sample in `ts` ticks (0 without
-/// samples), must reach past `seg - 1` ticks of `mvhd_ts`, or the edit is
-/// `Unsupported("edit list")`, and `segment_duration` is `seg` plus the source empty edit.
-fn track_edit(
-    source: &[Edit],
-    ts: u32,
-    mvhd_ts: u32,
-    end: u64,
-) -> Result<(Option<Edit>, u64), Error> {
+/// The offset edit keeps the source length. A source `segment_duration` `seg` of 0 stays 0; else
+/// the media from `media_time` to `end`, the decode end of the last sample in `ts` ticks (0
+/// without samples), must reach past `seg - 1` ticks of `mvhd_ts`, or the edit is
+/// `Unsupported("edit list")`.
+fn track_edit(source: &[Edit], ts: u32, mvhd_ts: u32, end: u64) -> Result<Vec<Edit>, Error> {
     const SHAPE: Error = Error::Unsupported("edit list");
     if mvhd_ts == 0 {
         return Err(TIMING);
     }
     let rate1 = |e: &Edit| e.rate_integer == 1 && e.rate_fraction == 0;
     let (empty, last) = match source {
-        [] => return Ok((None, 0)),
-        [last] => (0, last),
-        [e, last] if e.media_time == -1 && rate1(e) => (e.segment_duration, last),
+        [] => return Ok(Vec::new()),
+        [last] => (None, last),
+        [e, last] if e.media_time == -1 && rate1(e) => (Some(e), last),
         _ => return Err(SHAPE),
     };
     if last.media_time < 0 || !rate1(last) {
         return Err(SHAPE);
     }
-    let lead = half_up(empty, ts, mvhd_ts)?;
-    if lead > 0 && last.media_time > 0 {
+    // An empty edit of 0 ticks is no lead and is not written.
+    let empty = empty.filter(|e| e.segment_duration > 0);
+    if empty.is_some() && last.media_time > 0 {
         return Err(EMPTY_WITH_MEDIA_TIME);
     }
-    let mut segment_duration = last.segment_duration;
-    if segment_duration > 0 {
+    if last.segment_duration > 0 {
         let media_time = u64::try_from(last.media_time).map_err(|_| SHAPE)?;
         let covered = u128::from(end.saturating_sub(media_time))
             .checked_mul(u128::from(mvhd_ts))
             .ok_or(TIMING)?;
-        let needed = u128::from(segment_duration.saturating_sub(1))
+        let needed = u128::from(last.segment_duration.saturating_sub(1))
             .checked_mul(u128::from(ts))
             .ok_or(TIMING)?;
         if covered <= needed {
             return Err(SHAPE);
         }
-        segment_duration = segment_duration.checked_add(empty).ok_or(TIMING)?;
     }
-    let edit = Edit {
-        segment_duration,
-        ..*last
-    };
-    Ok((Some(edit), lead))
+    Ok(empty.into_iter().chain([last]).copied().collect())
 }
 
 /// The bytes of `e`, charged.
@@ -1134,11 +1095,12 @@ fn fragment_size(n: usize, audio: u64, data: u64) -> Result<(u32, u32), Error> {
 }
 
 /// The `sidx` `earliest_presentation_time` of the first fragment, after the edit list (ISO/IEC
-/// 14496-12 8.6.6): `max(0, cts - media_time) + empty * ts / mvhd_ts` (floor), where `cts` is the
-/// least composition time of the fragment, `media_time` that of the first edit that is not empty
-/// and `empty` the sum of the empty edits before it, in the `mvhd` timescale. Without edits it is
-/// `cts`. The second value is the media time the clamp cut off, `max(0, media_time - cts)`, which
-/// the first reference's `subsegment_duration` loses so that both stay on one timeline.
+/// 14496-12 8.6.6): `max(0, cts - media_time) + (2 * empty * ts + mvhd_ts) / (2 * mvhd_ts)`
+/// (`empty * ts / mvhd_ts` rounded half up), where `cts` is the least composition time of the
+/// fragment, `media_time` that of the first edit that is not empty and `empty` the sum of the
+/// empty edits before it, in the `mvhd` timescale. Without edits it is `cts`. The second value
+/// is the media time the clamp cut off, `max(0, media_time - cts)`, which the first reference's
+/// `subsegment_duration` loses so that both stay on one timeline.
 fn earliest(cts: u64, edits: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(u64, u64), Error> {
     let mut empty: u128 = 0;
     let mut media_time: i128 = 0;
@@ -1155,9 +1117,12 @@ fn earliest(cts: u64, edits: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(u64, u64
     let shown = i128::from(cts).checked_sub(media_time).ok_or(TIMING)?;
     let pre = u64::try_from(shown.min(0).unsigned_abs()).map_err(|_| TIMING)?;
     let shown = u128::try_from(shown.max(0)).map_err(|_| TIMING)?;
+    let mvhd_ts = u128::from(mvhd_ts);
     let lead = empty
         .checked_mul(u128::from(ts))
-        .and_then(|n| n.checked_div(u128::from(mvhd_ts)))
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(mvhd_ts))
+        .and_then(|n| n.checked_div(mvhd_ts.checked_mul(2)?))
         .ok_or(TIMING)?;
     let ept = shown
         .checked_add(lead)
@@ -1970,11 +1935,11 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         Ok(o.0)
     }
 
-    /// The `tkhd` duration of an audio track: from the offset edit's `media_time` (or without
-    /// one from the first decode time) to the end of the media, rounded up.
+    /// The `tkhd` duration of an audio track: the sum of its edits (an empty edit counts its own
+    /// length), from the offset edit's `media_time` (or without one from the first decode time)
+    /// to the end of the media, rounded up.
     fn audio_duration(&self, a: &Audio<'_>) -> Result<u64, Error> {
-        let edits = a.t.edit.as_slice();
-        track_duration(edits, a.t.start, a.next_dts, a.ts, self.mvhd_ts)
+        track_duration(&a.t.edits, a.t.start, a.next_dts, a.ts, self.mvhd_ts)
     }
 
     /// The `trak` of a copied track: `tkhd` and `mdhd` with new durations, the edit, `hdlr`,
@@ -1984,8 +1949,8 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         let t = a.t;
         let trak = o.open(b"trak");
         time_box(b"tkhd", "tkhd", &t.tkhd, 8, 60)?.write(o, self.audio_duration(a)?, None)?;
-        if let Some(e) = t.edit {
-            edts(o, &[e])?;
+        if !t.edits.is_empty() {
+            edts(o, &t.edits)?;
         }
         o.bytes(self.spec.raw.map(|r| r.tref(t.id)).unwrap_or_default());
         let mdia = o.open(b"mdia");
@@ -2188,10 +2153,18 @@ mod tests {
             earliest(20, &[edit(100, -1), edit(60, 10)], 600, 1000),
             Ok((70, 0))
         );
-        // Floor: 1 movie tick at 1000 is 0.6 media ticks.
+        // Half up: 1 movie tick at 1000 is 0.6 media ticks, 1; 25 is 15; 5 at ts 100 is 0.5, 1.
         assert_eq!(
             earliest(0, &[edit(1, -1), edit(5, 0)], 600, 1000),
-            Ok((0, 0))
+            Ok((1, 0))
+        );
+        assert_eq!(
+            earliest(0, &[edit(25, -1), edit(5, 0)], 600, 1000),
+            Ok((15, 0))
+        );
+        assert_eq!(
+            earliest(0, &[edit(5, -1), edit(5, 0)], 100, 1000),
+            Ok((1, 0))
         );
         // Clamped at 0: the edit starts 5 ticks after the first sample.
         assert_eq!(earliest(5, &[edit(60, 10)], 600, 600), Ok((0, 5)));
@@ -2241,42 +2214,40 @@ mod tests {
     }
 
     /// [`track_edit`] with media longer than every edit of these tests.
-    fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(Option<Edit>, u64), Error> {
+    fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<Vec<Edit>, Error> {
         track_edit(source, ts, mvhd_ts, u64::from(u32::MAX))
     }
 
     #[test]
     fn audio_edits() {
         let shape = Err(Error::Unsupported("edit list"));
-        assert_eq!(audio_edit(&[], 48000, 1000), Ok((None, 0)));
+        assert_eq!(audio_edit(&[], 48000, 1000), Ok(vec![]));
         assert_eq!(
             audio_edit(&[edit(120, 1024)], 48000, 1000),
-            Ok((Some(edit(120, 1024)), 0))
+            Ok(vec![edit(120, 1024)])
         );
-        // An empty edit of 100 ticks at mvhd 1000 is a lead of 4800 ticks at 48 kHz.
+        // An empty edit of 100 ticks is kept as it is, before the edit, at any timescale.
         assert_eq!(
             audio_edit(&[edit(100, -1), edit(120, 0)], 48000, 1000),
-            Ok((Some(edit(220, 0)), 4800))
+            Ok(vec![edit(100, -1), edit(120, 0)])
         );
-        // A lead before priming: 26 at mvhd 1000 is 1248 at 48 kHz.
+        assert_eq!(
+            audio_edit(&[edit(1, -1), edit(5, 0)], 48000, 7),
+            Ok(vec![edit(1, -1), edit(5, 0)])
+        );
+        // An empty edit of 0 ticks is no lead and is not written.
+        assert_eq!(
+            audio_edit(&[edit(0, -1), edit(5, 0)], 48000, 1000),
+            Ok(vec![edit(5, 0)])
+        );
+        // A lead before priming: 26 at mvhd 1000, and 1 tick even at ts 1.
         assert_eq!(
             audio_edit(&[edit(26, -1), edit(0, 1024)], 48000, 1000),
             Err(EMPTY_WITH_MEDIA_TIME)
         );
-        // An empty edit that rounds to no lead keeps the priming edit.
         assert_eq!(
             audio_edit(&[edit(1, -1), edit(0, 1024)], 1, 1000),
-            Ok((Some(edit(0, 1024)), 0))
-        );
-        // 1 tick at mvhd 7 is 6857.14 ticks at 48 kHz: 6857. 1 tick at mvhd 2000 is 0.5 at
-        // 1000: half up, 1.
-        assert_eq!(
-            audio_edit(&[edit(1, -1), edit(5, 0)], 48000, 7),
-            Ok((Some(edit(6, 0)), 6857))
-        );
-        assert_eq!(
-            audio_edit(&[edit(1, -1), edit(5, 0)], 1000, 2000),
-            Ok((Some(edit(6, 0)), 1))
+            Err(EMPTY_WITH_MEDIA_TIME)
         );
         let rate2 = Edit {
             rate_integer: 2,
@@ -2294,11 +2265,6 @@ mod tests {
         }
         assert_eq!(audio_edit(&[edit(1, 0)], 48000, 0), Err(TIMING));
         assert_eq!(audio_edit(&[], 48000, 0), Err(TIMING));
-        // A lead past u64.
-        assert_eq!(
-            audio_edit(&[edit(u64::MAX, -1), edit(5, 0)], 2, 1),
-            Err(TIMING)
-        );
     }
 
     #[test]
@@ -2307,7 +2273,7 @@ mod tests {
         // media_time 300, end 900: the media is 600 ticks; 600 * 600 > 599 * 600.
         assert_eq!(
             track_edit(&[edit(600, 300)], 600, 600, 900),
-            Ok((Some(edit(600, 300)), 0))
+            Ok(vec![edit(600, 300)])
         );
         // End 899: 599 * 600 <= 599 * 600.
         assert_eq!(track_edit(&[edit(600, 300)], 600, 600, 899), shape);
@@ -2315,22 +2281,14 @@ mod tests {
         assert_eq!(track_edit(&[edit(101, 0)], 10, 10, 100), shape);
         assert_eq!(
             track_edit(&[edit(100, 0)], 10, 10, 100),
-            Ok((Some(edit(100, 0)), 0))
+            Ok(vec![edit(100, 0)])
         );
-        // Segment duration 0 stays 0 whatever the end, and the lead is the empty edit.
+        // Segment duration 0 stays 0 whatever the end, and the empty edit is kept.
         assert_eq!(
             track_edit(&[edit(100, -1), edit(0, 0)], 600, 600, 50),
-            Ok((Some(edit(0, 0)), 100))
+            Ok(vec![edit(100, -1), edit(0, 0)])
         );
-        assert_eq!(
-            track_edit(&[edit(0, 0)], 600, 600, 0),
-            Ok((Some(edit(0, 0)), 0))
-        );
-        // seg + empty edit past u64, with the lead (about E / 1000) in range.
-        assert_eq!(
-            track_edit(&[edit(u64::MAX - 5, -1), edit(10, 0)], 1, 1000, u64::MAX),
-            Err(TIMING)
-        );
+        assert_eq!(track_edit(&[edit(0, 0)], 600, 600, 0), Ok(vec![edit(0, 0)]));
     }
 
     #[test]
