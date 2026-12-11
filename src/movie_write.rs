@@ -1516,9 +1516,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             ids.extend(audio.iter().map(|a| a.t.id));
             ids.sort_unstable();
             for (id, b) in &r.trefs {
-                if !b.is_empty()
-                    && ids.binary_search(id).is_ok()
-                    && !tref_known(&budget, b, &ids)?
+                if !b.is_empty() && ids.binary_search(id).is_ok() && !tref_known(&budget, b, &ids)?
                 {
                     return Err(Error::Malformed("tref id"));
                 }
