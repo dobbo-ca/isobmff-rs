@@ -56,10 +56,6 @@ const MAX_STBL_INDEX: u32 = 0xFFFF;
 const NOT_COPIED: [&str; 8] = [
     "sdtp", "padb", "stdp", "subs", "stps", "stsh", "saiz", "saio",
 ];
-/// The boxes besides a media header that a `meta` or `tmcd` copy may find under its `trak`.
-const TRACK_BOXES: [&[u8; 4]; 8] = [
-    b"dinf", b"hdlr", b"sgpd", b"sbgp", b"udta", b"meta", b"uuid", b"tref",
-];
 const TIMING: Error = Error::Unsupported("timing");
 const BITRATE: Error = Error::Unsupported("bitrate");
 /// A source empty edit (a start shift of more than 0 ticks) before an edit with `media_time`
@@ -267,7 +263,8 @@ impl CopiedTrack {
     /// one `stsd` entry, `"track entries"` for the same in a `meta` or `tmcd` track;
     /// `"sample entry"` for an audio entry other than `mp4a`, `"track entry"` for a `meta` entry
     /// other than `mebx` or a `tmcd` entry other than `tmcd`; `"track box"` for a `meta` or
-    /// `tmcd` track with a box outside the list above or without exactly one media header;
+    /// `tmcd` track with a box outside the list above, in another parent, or without exactly one
+    /// media header;
     /// `"mp4a version"` for an entry whose version field at the start of the `AudioSampleEntry`
     /// is not 0 (QuickTime sound description version 1 or 2, or the ISO/IEC 14496-12 12.2.3.2
     /// `AudioSampleEntryV1`); `"wave"` for an entry with a `wave` child; `"sdtp"`, `"padb"`,
@@ -327,14 +324,21 @@ impl CopiedTrack {
         let mut header = None;
         if !audio {
             const BOX: Error = Error::Unsupported("track box");
-            for (kind, e) in &track.other_boxes {
-                match &kind.0 {
-                    b"gmhd" | b"nmhd" | b"sthd" => {
+            // Each box only where the copy writes it: the media header, `dinf` and the data
+            // handler in `minf`, the sample groups in `stbl`, the raw boxes and `tref` in `trak`.
+            if track.other_parents.len() != track.other_boxes.len() {
+                return Err(BOX);
+            }
+            for ((kind, e), parent) in track.other_boxes.iter().zip(&track.other_parents) {
+                match (&kind.0, &parent.0) {
+                    (b"gmhd" | b"nmhd" | b"sthd", b"minf") => {
                         if header.replace(*e).is_some() {
                             return Err(BOX);
                         }
                     }
-                    k if TRACK_BOXES.contains(&k) => {}
+                    (b"dinf" | b"hdlr", b"minf")
+                    | (b"sgpd" | b"sbgp", b"stbl")
+                    | (b"udta" | b"meta" | b"uuid" | b"tref", b"trak") => {}
                     _ => return Err(BOX),
                 }
             }

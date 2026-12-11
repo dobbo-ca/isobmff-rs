@@ -1552,7 +1552,7 @@ fn check_copy(source: &[u8], kind: &[u8; 4], mhd: &[u8]) {
         bytes(&f, a.entries[0].range),
         bytes(source, st.entries[0].range)
     );
-    let moov = top(&f).into_iter().find(|b| b.0 == *b"moov").unwrap();
+    let moov = top_box(&f, b"moov")[0];
     let traks: Vec<_> = kids_of(&f, moov)
         .into_iter()
         .filter(|b| b.0 == *b"trak")
@@ -1628,6 +1628,12 @@ fn copied_track_kinds_refused() {
     };
     let mebx = || stsd_of(&[mebx_entry()]);
     assert!(copy_track(&meta(mebx(), &[], &gm), 0).is_ok());
+    let m = parse(&meta(mebx(), &[], &gm));
+    let t = &m.tracks[0];
+    let kinds: Vec<_> = t.other_boxes.iter().map(|(k, _)| k.0).collect();
+    let parents: Vec<_> = t.other_parents.iter().map(|p| p.0).collect();
+    assert_eq!(kinds, [*b"gmhd"]);
+    assert_eq!(parents, [*b"minf"]);
     unsupported(
         &meta(stsd_of(&[bx(b"mett", &[0; 8])]), &[], &gm),
         "track entry",
@@ -1656,6 +1662,25 @@ fn copied_track_kinds_refused() {
     let clip = bx(b"clip", &[]);
     unsupported(&meta(mebx(), &[], &[gm[0].clone(), clip]), "track box");
     unsupported(&meta(mebx(), &[bx(b"sdtp", &[0; 4])], &gm), "sdtp");
+    // A box on the list in the wrong parent: the media header directly under `trak`, `dinf`
+    // under `trak`, `udta` under `mdia`.
+    let in_trak =
+        |b: Vec<u8>, minf: &[Vec<u8>]| other_source(2, b"meta", mebx(), &[], minf, Some(b));
+    unsupported(&in_trak(gm[0].clone(), &[]), "track box");
+    unsupported(&in_trak(bx(b"dinf", &[]), &gm), "track box");
+    let mut t = Trak::video(2, &[]);
+    t.handler = *b"meta";
+    t.timescale = 48000;
+    t.stbl = vec![
+        mebx(),
+        stts(&[(5, 1024), (1, 500)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+    ];
+    t.minf_extra = gm.to_vec();
+    t.mdia_extra = vec![udta_box(&[bx(b"name", b"m")])];
+    unsupported(&mp4(&moov(&[t.build()], &[]), 64), "track box");
 }
 
 #[test]
@@ -1707,7 +1732,7 @@ fn copied_tracks_keep_order() {
         .map(|(i, _)| u32_at(&f, i + 8))
         .collect();
     assert_eq!(trex, [1, 3, 2]);
-    let moofs: Vec<_> = top(&f).into_iter().filter(|b| b.0 == *b"moof").collect();
+    let moofs: Vec<_> = top_box(&f, b"moof");
     assert_eq!(moofs.len(), 2);
     for moof in moofs {
         let ids: Vec<u32> = kids_of(&f, moof)
@@ -1773,7 +1798,7 @@ fn timed_copy(source: &[u8]) -> (Vec<u8>, Movie) {
 
 /// The `tkhd` duration (version 0) of the `trak` at `index` in `moov`.
 fn tkhd_duration(f: &[u8], index: usize) -> u32 {
-    let moov = top(f).into_iter().find(|b| b.0 == *b"moov").unwrap();
+    let moov = top_box(f, b"moov")[0];
     let traks: Vec<_> = kids_of(f, moov)
         .into_iter()
         .filter(|b| b.0 == *b"trak")
@@ -1932,7 +1957,7 @@ fn tref_copy(source: &[u8], copy: &[usize]) -> Result<Vec<u8>, Error> {
 
 /// The children of each `trak` of `moov`: type, start, end.
 fn trak_kids(f: &[u8]) -> Vec<Vec<([u8; 4], usize, usize)>> {
-    let moov = top(f).into_iter().find(|b| b.0 == *b"moov").unwrap();
+    let moov = top_box(f, b"moov")[0];
     kids_of(f, moov)
         .into_iter()
         .filter(|b| b.0 == *b"trak")
@@ -2203,6 +2228,13 @@ fn kinds_of(v: &[([u8; 4], usize, usize)]) -> Vec<[u8; 4]> {
 /// The children of the box at `(start, end)` (a plain box: 8-byte header).
 fn kids_of(f: &[u8], b: ([u8; 4], usize, usize)) -> Vec<([u8; 4], usize, usize)> {
     kids(f, b.1 + 8, b.2)
+}
+
+/// The top-level boxes of type `kind`: type, start, end (not size, as [`top`] gives).
+fn top_box(f: &[u8], kind: &[u8; 4]) -> Vec<([u8; 4], usize, usize)> {
+    let mut v = kids(f, 0, f.len());
+    v.retain(|b| b.0 == *kind);
+    v
 }
 
 #[test]

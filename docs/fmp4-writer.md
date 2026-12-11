@@ -258,10 +258,12 @@ Track kinds:
 For `meta` and `tmcd`, other than one `stsd` entry is `Unsupported("track entries")` and one entry
 of another type (`mett`, `urim`, `tc64`, ...) is `Unsupported("track entry")`. The checks for
 `tapt`, the boxes in the table below, fragment sample groups and `sbgp` hold for them too. After
-them every box that `Track::other_boxes` lists for a `meta` or `tmcd` track must be one of `gmhd`,
-`nmhd`, `sthd` (the media header), `dinf`, `hdlr` (the `minf` data handler), `sgpd`, `sbgp`,
-`udta`, `meta`, `uuid` or `tref`; any other type, or other than exactly one media header, is
-`Unsupported("track box")`. The media header is copied as a whole box, byte for byte; an audio
+them every box that `Track::other_boxes` lists for a `meta` or `tmcd` track must be one of these,
+in this parent (`Track::other_parents`): `gmhd`, `nmhd` or `sthd` (the media header), `dinf` and
+`hdlr` (the data handler) in `minf`; `sgpd` and `sbgp` in `stbl`; `udta`, `meta`, `uuid` and
+`tref` in `trak`. Any other box, a listed box in another parent, or other than exactly one media
+header is `Unsupported("track box")`: the copy writes each box in its own place and would
+otherwise move it or drop it. The media header is copied as a whole box, byte for byte; an audio
 track is not checked against this list and gets `smhd`. An `mdhd` timescale of 0 is
 `Unsupported("timing")` for every kind.
 
@@ -297,7 +299,7 @@ It accepts only what has been checked to play:
 | an audio entry other than `mp4a` | `Unsupported("sample entry")` |
 | a `meta` or `tmcd` track with other than one `stsd` entry | `Unsupported("track entries")` |
 | a `meta` entry other than `mebx`, a `tmcd` entry other than `tmcd` | `Unsupported("track entry")` |
-| a `meta` or `tmcd` track with a box outside the list above, or with no or several media headers | `Unsupported("track box")` |
+| a `meta` or `tmcd` track with a box outside the list above or in another parent, or with no or several media headers | `Unsupported("track box")` |
 | an `mp4a` whose 16-bit version at the start of the `AudioSampleEntry` is not 0 (QuickTime sound description version 1 or 2, or the 14496-12 12.2.3.2 `AudioSampleEntryV1`) | `Unsupported("mp4a version")` |
 | an `mp4a` with a `wave` child | `Unsupported("wave")` |
 | `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` in the track or its fragments | `Unsupported("<type>")` |
