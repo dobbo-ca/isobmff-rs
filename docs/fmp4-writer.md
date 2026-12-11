@@ -1,7 +1,8 @@
 # Fragmented MP4 writer
 
-`isobmff::MovieWriter` (`src/movie_write.rs`) writes an `av01` video track, and the AAC (`mp4a`)
-tracks it copies from the source, as a fragmented MP4 file
+`isobmff::MovieWriter` (`src/movie_write.rs`) writes an `av01` video track, and the AAC (`mp4a`),
+timed metadata (`mebx`) and time code (`tmcd`) tracks it copies from the source, as a fragmented
+MP4 file
 (ISO/IEC 14496-12 8.8 movie fragments, AV1 Codec ISO Media File Format Binding, "AV1-ISOBMFF"). It
 is pure Rust, std only, and takes the same `Limits` and cancel flag as the parser. It does not
 encode and does not look inside the AV1 bitstream.
@@ -239,39 +240,71 @@ source edit list or a result past `i64`/`u64` is `Unsupported("timing")`.
 An `av01` copy has `delta` 0, so `S = 0` whenever `p0 >= 0`, and the edit list is the source's
 when the source has no empty edit (otherwise only its rate-1 edit, with shift `E'`).
 
-Audio tracks do not go through `copy_edits`: their edit is the offset edit below.
+Copied tracks do not go through `copy_edits`: their edit is the offset edit below.
 
-### Audio tracks
+### Copied tracks
 
 `CopiedTrack::read(movie, track, r, limits, cancel)` reads, from the file the track was parsed
 from, an owned copy of everything the writer needs: the `tkhd` and `mdhd` payloads, the whole
-`hdlr` and sample entry, the whole `sgpd` boxes of `stbl`, the runs of its `sbgp` boxes, the edit
-and the decode time of the first sample.
+`hdlr` and sample entry, for a `meta` or `tmcd` track the whole media header, the whole `sgpd`
+boxes of `stbl`, the runs of its `sbgp` boxes, the edit and the decode time of the first sample.
 
-The edit: an audio track carries at most one offset edit (`segment_duration` 0, rate 1,
-`media_time` = the source's, the priming) and never an empty edit (`media_time` -1), which some
-players ignore in a progressive file. A source `[empty(d), edit]` whose lead (below) is above 0
-and whose `media_time` is above 0 is `Unsupported("timing: empty edit with media_time")`:
-priming cannot be cut. Otherwise it gives the offset edit and
+Track kinds:
+
+- handler `soun` with one `mp4a` entry (audio);
+- handler `meta` with one `mebx` entry (QuickTime timed metadata);
+- handler `tmcd` with one `tmcd` entry (QuickTime time code).
+
+For `meta` and `tmcd`, other than one `stsd` entry is `Unsupported("track entries")` and one entry
+of another type (`mett`, `urim`, `tc64`, ...) is `Unsupported("track entry")`. The checks for
+`tapt`, the boxes in the table below, fragment sample groups and `sbgp` hold for them too. After
+them every box that `Track::other_boxes` lists for a `meta` or `tmcd` track must be one of `gmhd`,
+`nmhd`, `sthd` (the media header), `dinf`, `hdlr` (the `minf` data handler), `sgpd`, `sbgp`,
+`udta`, `meta`, `uuid` or `tref`; any other type, or other than exactly one media header, is
+`Unsupported("track box")`. The media header is copied as a whole box, byte for byte; an audio
+track is not checked against this list and gets `smhd`. An `mdhd` timescale of 0 is
+`Unsupported("timing")` for every kind.
+
+The copied tracks are written in the order of `MovieSpec::audio`, after the video track, in
+`moov`, in `mvex` and in each `moof`. The caller gives them in source `trak` order.
+
+The edit: a copied track carries at most one offset edit (rate 1, `media_time` = the source's,
+the priming for audio) and never an empty edit (`media_time` -1), which some players ignore in a
+progressive file. A source `[empty(d), edit]` whose lead (below) is above 0 and whose
+`media_time` is above 0 is `Unsupported("timing: empty edit with media_time")`: priming cannot be
+cut. Otherwise it gives the offset edit and
 moves every decode time later by `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)`, `d * ts / mvhd_ts`
-rounded half up as for video (the first `tfdt` included). A `segment_duration` of 0 runs to the end of the media, so the
-end of the source edit (an end trim) is not kept. The `tkhd` duration is the media from
-`media_time` to the end, in the `mvhd` timescale, rounded up. It accepts only what has been
-checked to play:
+rounded half up as for video (the first `tfdt` included).
+
+- Audio: `segment_duration` 0 runs to the end of the media, so the end of the source edit (an end
+  trim) is not kept. The `tkhd` duration is the media from `media_time` to the end, in the `mvhd`
+  timescale, rounded up.
+- `meta` and `tmcd`: the copy keeps the length of the source edit. With `seg` the source edit's
+  `segment_duration`, `mts` the `mvhd` timescale, `ts` the `mdhd` timescale, `d` the source empty
+  edit (0 without one) and `sum` the media from `media_time` to the decode end of the last sample
+  (0 without samples): `seg` 0 stays 0; `seg` above 0 with `sum * mts <= (seg - 1) * ts` (the
+  media ends at least one movie tick before the edit) is `Unsupported("edit list")`; else
+  `segment_duration` is `seg + d` (past `u64` is `Unsupported("timing")`). The `tkhd` duration is
+  the sum of the written edits, so the movie lasts as long as the longest track.
+
+It accepts only what has been checked to play:
 
 | Source | Error |
 |---|---|
-| handler other than `soun` | `Unsupported("handler")` |
+| handler other than `soun`, `meta` or `tmcd` | `Unsupported("handler")` |
 | a `tapt` in the track | `Unsupported("tapt")` |
-| other than one `stsd` entry | `Unsupported("sample entries")` |
-| an entry other than `mp4a` | `Unsupported("sample entry")` |
+| an audio track with other than one `stsd` entry | `Unsupported("sample entries")` |
+| an audio entry other than `mp4a` | `Unsupported("sample entry")` |
+| a `meta` or `tmcd` track with other than one `stsd` entry | `Unsupported("track entries")` |
+| a `meta` entry other than `mebx`, a `tmcd` entry other than `tmcd` | `Unsupported("track entry")` |
+| a `meta` or `tmcd` track with a box outside the list above, or with no or several media headers | `Unsupported("track box")` |
 | an `mp4a` whose 16-bit version at the start of the `AudioSampleEntry` is not 0 (QuickTime sound description version 1 or 2, or the 14496-12 12.2.3.2 `AudioSampleEntryV1`) | `Unsupported("mp4a version")` |
 | an `mp4a` with a `wave` child | `Unsupported("wave")` |
 | `sdtp`, `padb`, `stdp`, `subs`, `stps`, `stsh`, `saiz` or `saio` in the track or its fragments | `Unsupported("<type>")` |
 | `sgpd` or `sbgp` in a `traf` of the source | `Unsupported("fragment sample groups")` |
 | an `sbgp` `group_description_index` above 0xFFFF (legal in `stbl`, read as fragment-local in a `traf`) | `Unsupported("group index")` |
-| an edit list other than none, `[edit]` or `[empty, edit]` at rate 1 with a last `media_time` of 0 or more | `Unsupported("edit list")` |
-| an `mvhd` timescale of 0 (with or without an edit list); a lead past `u64`; a first decode time below 0 | `Unsupported("timing")` |
+| an edit list other than none, `[edit]` or `[empty, edit]` at rate 1 with a last `media_time` of 0 or more; for `meta` and `tmcd`, an edit longer than its media (rule above) | `Unsupported("edit list")` |
+| an `mdhd` timescale of 0; an `mvhd` timescale of 0 (with or without an edit list); a lead past `u64`; a first decode time below 0; a `meta` or `tmcd` edit length or decode end past `u64` | `Unsupported("timing")` |
 | an empty edit with a lead above 0 before an edit with `media_time` above 0 | `Unsupported("timing: empty edit with media_time")` |
 | an `sbgp` that is not one whole box of version 0 or 1, whose runs do not fit, or that covers more samples than the track has | `Malformed("sbgp")` |
 
@@ -281,12 +314,14 @@ an entry copied byte for byte into an `iso5` file plays; ffprobe reading it is n
 other rejected boxes would be dropped silently by the copy; they are rejected instead until the
 copy carries them.
 
-The writer copies the entry, `hdlr` and `sgpd` byte for byte, rebuilds `smhd` and `dinf`, writes
-`tkhd`, `mdhd` with new durations and the offset edit. An audio sample takes any flags
+The writer copies the entry, `hdlr`, `sgpd` and, for `meta` and `tmcd`, the media header byte for
+byte, rebuilds `smhd` (audio) and `dinf`, writes `tkhd`, `mdhd` with new durations and the edit.
+A `meta` or `tmcd` track has no `smhd`; the `hdlr` and `dinf` of its `minf` are not copied
+(`dinf` is rebuilt). A copied sample takes any flags
 (`WriteSample::copy` gives the source's fragment flags; for a sample of `moov`, 0 when it is sync
 and `sample_is_non_sync_sample` when it is not) and must have a `cto` of 0
-(`Unsupported("composition offset")`). An audio track id equal to the video's or to another
-audio track's is `Malformed("track id")` in `new`.
+(`Unsupported("composition offset")`). A copied track id equal to the video's or to another
+copied track's is `Malformed("track id")` in `new`.
 
 ### Raw boxes
 
@@ -295,14 +330,24 @@ copies of the source boxes that the copy carries byte for byte: every `udta` and
 `meta` that is not inside a `udta`, as whole boxes (header included), at three levels: the top
 level (`Movie::top`), the children of `moov` (`Movie::moov`) and the children of each `trak`
 (`Track::raw`, by source track id). Within a level the boxes keep their file order. A `meta`
-inside a `udta` is part of that `udta` and is copied once, with it. `tref` is not copied.
+inside a `udta` is part of that `udta` and is copied once, with it.
+
+It also reads the `tref` of each track (`Track::raw.tref`) as a whole box, byte for byte. More
+than one `tref` in a `trak` is `Unsupported("tref")`. Each child of a `tref` must be a whole box
+with a 32-bit size of at least 8 and a payload of whole 32-bit track ids, else
+`Malformed("tref")`. A non-zero id that is not the id of a track of `movie` is
+`Unsupported("tref id")`, whatever the reference type. Ids of 0 are copied.
 
 The writer places them (with `MovieSpec::raw`):
 
 - top level: right after `ftyp`, before `moov` (also those that follow `moov` in the source);
 - `moov` level: after `mvex`, the last children of `moov`;
 - `trak` level: after `mdia`, in the written `trak` whose track id is the source id (the video
-  track and each `CopiedTrack`); the boxes of a source track that is not written are dropped.
+  track and each `CopiedTrack`); the boxes of a source track that is not written are dropped;
+- `tref`: in the written `trak` whose track id is the source id, after `tkhd`, `tapt` and `edts`
+  and before `mdia`. `MovieWriter::new` refuses a `tref` of a written track that has a non-zero
+  id that is not the id of a written track (`Malformed("tref id")`): the caller dropped a track
+  that a kept track names.
 
 No offset in the file depends on them: every `tfhd` sets `default-base-is-moof` and `sidx` stays
 the last box of the head with `first_offset` 0, so the head only grows by their size. The writer
@@ -317,6 +362,16 @@ of its parent, so it was last there) gets its real size, since a top-level box m
 | the copies above `max_alloc` | `LimitExceeded(Alloc)` |
 | the cancel flag (checked before each box) | `Cancelled` |
 | a box of size 0 (to the end of its parent) whose real size is past `u32` | `Unsupported("box size")` |
+| more than one `tref` in a `trak` | `Unsupported("tref")` |
+| a `tref` id other than 0 that is not a track of the movie | `Unsupported("tref id")` |
+| a `tref` or a child of it that is not whole as above | `Malformed("tref")` |
+| in `MovieWriter::new`, a `tref` id other than 0 that is not a written track | `Malformed("tref id")` |
+
+### Deviations
+
+- `gmhd` is not one of the ISO/IEC 14496-12 media headers (`vmhd`, `smhd`, `hmhd`, `nmhd`,
+  `sthd`); a `meta` or `tmcd` track keeps the one the source has, copied as QuickTime writes it.
+- `tref` ids of 0 are copied.
 
 ### Track aperture
 
@@ -401,7 +456,7 @@ count. The cancel flag is checked in `new`, `push`, `cut` and `finish`. See docs
 
 ## Not written yet
 
-- **`tref`, sample groups of `av01`, `sdtp`**: not part of the copy.
+- **Sample groups of `av01`, `sdtp`**: not part of the copy.
 
 ## Tests
 
@@ -426,7 +481,13 @@ errors. The raw-box tests: a source with a top-level `uuid` and `udta`, `moov`-l
 copied and read back through the reader, every box byte for byte by its path and in its place,
 the `meta` inside the `udta` copied once, the sample bytes and `sidx` of the copy still right;
 a box past the end of the file (`Truncated`), a top-level box of size 0 given its real size,
-`max_alloc` one byte short, cancel. The `tapt` tests: unscaled byte for byte, scaled 1920x1080 to 1280x720 and to 960x540 (the vectors above),
+`max_alloc` one byte short, cancel. The `mebx`, `tmcd` and `tref` tests: a `meta` + `mebx` +
+`gmhd` track, a `tmcd` + `tmcd` track and one with `nmhd` copied and read back (`hdlr`, media
+header and entry bytes, no `smhd`), the order of the copied tracks in `moov`, `mvex` and each
+`traf`, every refused kind, box and entry count, the edit length rule (equal, shorter, one tick
+short, rounded up, with an empty edit, `seg` 0, no samples), an `mdhd` timescale of 0, `tref`
+placed before `mdia`, a `tref` id of 0, every `tref` error and a `tref` that names a track the
+caller dropped. The `tapt` tests: unscaled byte for byte, scaled 1920x1080 to 1280x720 and to 960x540 (the vectors above),
 every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The unit tests also pin the audio edit rule, a lead that is not a whole number of track
 ticks rounded half up included. `tests/alloc.rs` checks that 1000
 fragments cost no more heap than 10 beyond their `sidx` entries. The CI oracle rewraps the `av01`
