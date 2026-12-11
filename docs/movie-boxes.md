@@ -151,7 +151,8 @@ tile the file, nothing trails) is `tail.is_none()`.
 
 `Movie::mvhd: Extent` (empty, offset and length 0, without `mvhd`) and `Track::mdhd: Extent` are the payloads of
 `mvhd` and `mdhd`, like `Track::tkhd`. A copy that keeps the source headers passes these bytes to the fragmented
-MP4 writer (docs/fmp4-writer.md), which writes the durations anew.
+MP4 writer (docs/fmp4-writer.md), which writes the durations anew; the `tkhd` duration is the presented
+duration, an edit with `segment_duration` 0 counted from its `media_time` to the end of the media.
 
 ### Layouts
 

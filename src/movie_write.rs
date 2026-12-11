@@ -992,22 +992,36 @@ fn earliest(cts: u64, edits: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(u64, u64
     Ok((ept, pre))
 }
 
-/// The `tkhd` duration in the `mvhd` timescale: the sum of the edits, or without edits the media
-/// duration rounded up.
-fn track_duration(edits: &[Edit], media: u64, ts: u32, mvhd_ts: u32) -> Result<u64, Error> {
-    if edits.is_empty() {
+/// The `tkhd` duration in the `mvhd` timescale of a track whose media runs from decode time
+/// `start` to `end`: the sum of the edits, where an edit with `segment_duration` 0 and a
+/// `media_time` of 0 or more runs from `media_time` to `end`; without edits, `end - start`.
+/// Media times are converted to the `mvhd` timescale rounded up.
+fn track_duration(
+    edits: &[Edit],
+    start: u64,
+    end: u64,
+    ts: u32,
+    mvhd_ts: u32,
+) -> Result<u64, Error> {
+    let up = |media: u64| {
         let ts = u128::from(ts);
-        return u128::from(media)
+        u128::from(media)
             .checked_mul(u128::from(mvhd_ts))
             .and_then(|n| n.checked_add(ts.checked_sub(1)?))
             .and_then(|n| n.checked_div(ts))
             .and_then(|n| u64::try_from(n).ok())
-            .ok_or(TIMING);
+            .ok_or(TIMING)
+    };
+    if edits.is_empty() {
+        return up(end.saturating_sub(start));
     }
-    edits
-        .iter()
-        .try_fold(0u64, |a, e| a.checked_add(e.segment_duration))
-        .ok_or(TIMING)
+    edits.iter().try_fold(0u64, |a, e| {
+        let d = match (e.segment_duration, u64::try_from(e.media_time)) {
+            (0, Ok(from)) => up(end.saturating_sub(from))?,
+            (d, _) => d,
+        };
+        a.checked_add(d).ok_or(TIMING)
+    })
 }
 
 /// What `btrt` needs: the largest sample, the bytes of all samples and the most bytes in a 1 s
@@ -1640,7 +1654,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         let tkhd = time_box(b"tkhd", "tkhd", h.tkhd, 8, 60)?;
         let mdhd = time_box(b"mdhd", "mdhd", h.mdhd, 4, 4)?;
         let media = self.next_dts.saturating_sub(h.start);
-        let track = track_duration(h.edits, media, self.ts, self.mvhd_ts)?;
+        let track = track_duration(h.edits, h.start, self.next_dts, self.ts, self.mvhd_ts)?;
         let (ept, pre) = earliest(h.start, h.edits, self.ts, self.mvhd_ts)?;
         let btrt = self.rates.btrt(media, self.ts)?;
         let mut longest = track;
@@ -1765,10 +1779,8 @@ impl<'a, W: Write> MovieWriter<'a, W> {
     /// The `tkhd` duration of an audio track: from the offset edit's `media_time` (or without
     /// one from the first decode time) to the end of the media, rounded up.
     fn audio_duration(&self, a: &Audio<'_>) -> Result<u64, Error> {
-        let from =
-            a.t.edit
-                .map_or(a.t.start, |e| u64::try_from(e.media_time).unwrap_or(0));
-        track_duration(&[], a.next_dts.saturating_sub(from), a.ts, self.mvhd_ts)
+        let edits = a.t.edit.as_slice();
+        track_duration(edits, a.t.start, a.next_dts, a.ts, self.mvhd_ts)
     }
 
     /// The `trak` of a copied audio track: `tkhd` and `mdhd` with new durations, the offset
@@ -1966,18 +1978,41 @@ mod tests {
 
     #[test]
     fn track_durations() {
-        assert_eq!(track_duration(&[], 80, 600, 1000), Ok(134));
-        assert_eq!(track_duration(&[], 60, 600, 600), Ok(60));
-        assert_eq!(track_duration(&[], 0, 600, 1000), Ok(0));
+        assert_eq!(track_duration(&[], 0, 80, 600, 1000), Ok(134));
+        assert_eq!(track_duration(&[], 0, 60, 600, 600), Ok(60));
+        assert_eq!(track_duration(&[], 0, 0, 600, 1000), Ok(0));
+        assert_eq!(track_duration(&[], 20, 100, 600, 1000), Ok(134));
         assert_eq!(
-            track_duration(&[edit(7, -1), edit(9, 0)], 80, 600, 1000),
+            track_duration(&[edit(7, -1), edit(9, 0)], 0, 80, 600, 1000),
             Ok(16)
         );
         assert_eq!(
-            track_duration(&[edit(u64::MAX, 0), edit(1, 0)], 0, 1, 1),
+            track_duration(&[edit(u64::MAX, 0), edit(1, 0)], 0, 0, 1, 1),
             Err(TIMING)
         );
-        assert_eq!(track_duration(&[], u64::MAX, 1, 2), Err(TIMING));
+        assert_eq!(track_duration(&[], 0, u64::MAX, 1, 2), Err(TIMING));
+        // Video, [edit seg 0, media_time 10], media 0..90 at ts 600, mvhd 1000: the edit runs
+        // from 10 to 90, 80 ticks = 133.3 movie ticks, rounded up to 134 (it was 0).
+        assert_eq!(track_duration(&[edit(0, 10)], 0, 90, 600, 1000), Ok(134));
+        // [empty 7, edit seg 0, media_time 0], media 0..80: 7 + ceil(80 * 1000 / 600) = 141.
+        assert_eq!(
+            track_duration(&[edit(7, -1), edit(0, 0)], 0, 80, 600, 1000),
+            Ok(141)
+        );
+        // A media_time past the end presents nothing.
+        assert_eq!(track_duration(&[edit(0, 100)], 0, 90, 600, 1000), Ok(0));
+        // Audio, unchanged: offset edit (0, 1024) at ts 48000, mvhd 1000, media 0..97 025:
+        // ceil(96 001 * 1000 / 48 000) = 2001; no edit, media 2048..50 048: 1000.
+        assert_eq!(
+            track_duration(&[edit(0, 1024)], 0, 97_025, 48000, 1000),
+            Ok(2001)
+        );
+        assert_eq!(track_duration(&[], 2048, 50_048, 48000, 1000), Ok(1000));
+        // The run to the end overflows the conversion.
+        assert_eq!(
+            track_duration(&[edit(0, 0)], 0, u64::MAX, 1, 2),
+            Err(TIMING)
+        );
     }
 
     #[test]

@@ -188,10 +188,16 @@ and the writer never writes a `traf` `sgpd`.
 ### Durations
 
 - `mdhd`: the sum of the sample durations.
-- `tkhd`: the sum of the `segment_duration`s of the edit list; without edits, the `mdhd` duration
-  converted to the `mvhd` timescale, rounded up. An audio track (its offset edit has
-  `segment_duration` 0): the media from the edit's `media_time`, or without an edit from the
-  first decode time, to the end, converted the same way.
+- `tkhd`: the presented duration, the sum of the `segment_duration`s of the edit list, where an
+  edit with `segment_duration` 0 and a `media_time` of 0 or more (it runs to the end of the
+  media) counts the media from its `media_time` to the end (the last decode time plus its
+  duration; 0 if `media_time` is past it), converted to the `mvhd` timescale, rounded up; without
+  edits, the `mdhd` duration converted the same way. The rule is the same for video and audio
+  tracks: an audio offset edit counts from its `media_time`, a video edit list `[edit]` or
+  `[empty, edit]` whose edit has `segment_duration` 0 counts the empty edit plus the run to the
+  end. Vectors at `ts` 600, `mvhd_ts` 1000: `[edit(0, media_time 10)]` with media 0 to 90 gives
+  `ceil(80 * 1000 / 600)` = 134; `[empty(7), edit(0, media_time 0)]` with media 0 to 80 gives
+  7 + 134 = 141.
 - `mvhd` and `mehd`: the largest `tkhd` duration, audio tracks included.
 
 ### Edit list of a shifted copy
