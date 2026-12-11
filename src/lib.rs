@@ -208,6 +208,7 @@ mod metadata;
 mod mini;
 mod movie;
 mod movie_write;
+mod mp4a;
 mod props;
 pub mod transform;
 mod write;

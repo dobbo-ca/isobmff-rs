@@ -262,3 +262,222 @@ fn u16_at(b: &[u8], at: usize) -> Option<u16> {
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     b.get(at..)?.first_chunk::<4>().map(|x| u32::from_be_bytes(*x))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::Limits;
+
+    fn bx(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        let size = u32::try_from(body.len() + 8).unwrap();
+        [&size.to_be_bytes()[..], kind, &body].concat()
+    }
+
+    fn go(b: Vec<u8>) -> Result<Vec<u8>, Error> {
+        let cancel = AtomicBool::new(false);
+        written(&Budget::new(&Limits::default(), &cancel), b)
+    }
+
+    fn refused(b: Vec<u8>, what: &'static str) {
+        assert_eq!(go(b), Err(Error::Unsupported(what)));
+    }
+
+    /// An `esds` of the `objectTypeIndication` `object` and the `AudioSpecificConfig` `asc`, with
+    /// the ES flags and their fields `es`; every descriptor size takes 2 bytes.
+    fn esds_of(es: &[u8], object: u8, asc: &[u8]) -> Vec<u8> {
+        let d = |tag: u8, body: &[u8]| {
+            let n = u8::try_from(body.len()).unwrap();
+            [&[tag, 0x80, n][..], body].concat()
+        };
+        let config = [&[object, 0x15][..], &[0; 11], &d(5, asc)].concat();
+        let es = [&[0, 1][..], es, &d(4, &config), &d(6, &[2])].concat();
+        bx(b"esds", &[&[0; 4], &d(3, &es)])
+    }
+
+    /// AAC LC at 48 kHz.
+    fn esds() -> Vec<u8> {
+        esds_of(&[0], 0x40, &[0x11, 0x90])
+    }
+
+    /// The `wave` as ffmpeg writes it.
+    fn wave() -> Vec<u8> {
+        let mp4a = bx(b"mp4a", &[&[0; 4]]);
+        bx(
+            b"wave",
+            &[&bx(b"frma", &[b"mp4a"]), &mp4a, &esds(), &bx(&[0; 4], &[])],
+        )
+    }
+
+    /// The fields of every version up to the channel count, with the `data_reference_index` 3.
+    fn start(version: u8) -> [u8; 16] {
+        [0, 0, 0, 0, 0, 0, 0, 3, 0, version, 0, 0, 0, 0, 0, 0]
+    }
+
+    fn v0(channels: u8, rate: u32, children: &[u8]) -> Vec<u8> {
+        let rate = (rate << 16).to_be_bytes();
+        let format = [0, channels, 0, 16, 0, 0, 0, 0];
+        bx(b"mp4a", &[&start(0), &format, &rate, children])
+    }
+
+    /// Version 1, stereo at 44.1 kHz, with the packet sizes ffmpeg writes.
+    fn v1(children: &[u8]) -> Vec<u8> {
+        let rate = (44100u32 << 16).to_be_bytes();
+        let sizes = [0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+        let format = [0, 2, 0, 16, 0xFF, 0xFE, 0, 0];
+        bx(b"mp4a", &[&start(1), &format, &rate, &sizes, children])
+    }
+
+    /// Version 2, 6 channels at 48 kHz.
+    fn v2(flags: u8, children: &[u8]) -> Vec<u8> {
+        let format = [0, 3, 0, 16, 0xFF, 0xFE, 0, 0, 0, 1, 0, 0, 0, 0, 0, 72];
+        let rate = 48000f64.to_be_bytes();
+        let rest = [
+            0, 0, 0, 6, 0x7F, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags, 0, 0, 0, 0, 0, 0, 4, 0,
+        ];
+        bx(b"mp4a", &[&start(2), &format, &rate, &rest, children])
+    }
+
+    /// `b` with `bytes` at `at`.
+    fn patched(mut b: Vec<u8>, at: usize, bytes: &[u8]) -> Vec<u8> {
+        b[at..at + bytes.len()].copy_from_slice(bytes);
+        b
+    }
+
+    #[test]
+    fn version_0_kept() {
+        let e = v0(2, 48000, &esds());
+        assert_eq!(go(e.clone()), Ok(e));
+        // Bytes after the children that are not a box.
+        let e = v0(2, 48000, &[&esds()[..], &[0; 3]].concat());
+        assert_eq!(go(e.clone()), Ok(e));
+        refused(v0(2, 48000, &[esds(), wave()].concat()), "wave");
+    }
+
+    #[test]
+    fn versions_1_and_2_rewritten() {
+        let chan = bx(b"chan", &[&[7; 12]]);
+        let btrt = bx(b"btrt", &[&[9; 12]]);
+        let source = [&chan[..], &wave(), &btrt].concat();
+        let want = [&chan[..], &esds(), &btrt].concat();
+        assert_eq!(go(v1(&source)), Ok(v0(2, 44100, &want)));
+        assert_eq!(go(v2(0, &source)), Ok(v0(6, 48000, &want)));
+        // A direct `esds`, and a `wave` that holds nothing else.
+        assert_eq!(go(v1(&esds())), Ok(v0(2, 44100, &esds())));
+        let bare = bx(b"wave", &[&esds()]);
+        assert_eq!(go(v2(0, &bare)), Ok(v0(6, 48000, &esds())));
+        // The packet sizes of both versions can have any value.
+        let e = patched(v1(&esds()), 36, &[0xAB; 16]);
+        assert_eq!(go(e), Ok(v0(2, 44100, &esds())));
+        let e = patched(v2(0, &esds()), 68, &[0xAB; 4]);
+        assert_eq!(go(e), Ok(v0(6, 48000, &esds())));
+    }
+
+    #[test]
+    fn fixed_fields_refused() {
+        refused(patched(v1(&wave()), 16, &[0, 3]), "mp4a version");
+        refused(bx(b"mp4a", &[&[0; 6]]), "mp4a version");
+        let cut = |b: Vec<u8>, n: usize| bx(b"mp4a", &[&b[8..n]]);
+        refused(cut(v1(&[]), 51), "mp4a size");
+        refused(cut(v2(0, &[]), 71), "mp4a size");
+        for (at, bytes, what) in [
+            (13, &[1][..], "mp4a reserved"),
+            (19, &[1][..], "mp4a revision"),
+            (20, &b"appl"[..], "mp4a vendor"),
+            (27, &[8][..], "mp4a sample size"),
+            (28, &[0xFF, 0xFF][..], "mp4a compression id"),
+            (28, &[0, 0][..], "mp4a compression id"),
+            (31, &[1][..], "mp4a packet size"),
+        ] {
+            refused(patched(v1(&wave()), at, bytes), what);
+            refused(patched(v2(0, &wave()), at, bytes), what);
+        }
+        for at in [25, 35, 39, 55, 59, 67] {
+            refused(patched(v2(0, &wave()), at, &[1]), "mp4a v2 fields");
+        }
+    }
+
+    #[test]
+    fn children_refused() {
+        let end = bx(&[0; 4], &[]);
+        let frma = bx(b"frma", &[b"mp4a"]);
+        let inner = bx(b"mp4a", &[&[0; 4]]);
+        let in_wave = |parts: &[&[u8]]| bx(b"wave", parts);
+        for children in [
+            // A terminator outside `wave`, bytes that are not a box, a box past the end.
+            [esds(), end.clone()].concat(),
+            [&esds()[..], &[0; 3]].concat(),
+            [&esds()[..], &[0, 0, 0, 9], b"chan"].concat(),
+            // Two `wave`; one without an `esds` next to a direct one.
+            [wave(), wave()].concat(),
+            [esds(), in_wave(&[&frma])].concat(),
+            // In `wave`: a second `frma` or `mp4a`, other payloads, another box, a box after
+            // the terminator.
+            in_wave(&[&frma, &frma, &esds()]),
+            in_wave(&[&inner, &inner, &esds()]),
+            in_wave(&[&bx(b"frma", &[b"alac"]), &esds()]),
+            in_wave(&[&bx(b"mp4a", &[&[0, 0, 0, 1]]), &esds()]),
+            in_wave(&[&esds(), &bx(b"enda", &[&[0; 2]])]),
+            in_wave(&[&end, &esds()]),
+            in_wave(&[&esds(), &bx(&[0; 4], &[&[0]])]),
+        ] {
+            refused(v1(&children), "mp4a children");
+            refused(v2(0, &children), "mp4a children");
+        }
+        for children in [
+            Vec::new(),
+            in_wave(&[&frma, &inner, &end]),
+            [esds(), esds()].concat(),
+            [esds(), wave()].concat(),
+            in_wave(&[&esds(), &esds()]),
+        ] {
+            refused(v1(&children), "mp4a esds count");
+            refused(v2(0, &children), "mp4a esds count");
+        }
+    }
+
+    #[test]
+    fn flags_of_version_2() {
+        assert_eq!(go(v2(2, &wave())), Ok(v0(6, 48000, &esds())));
+        refused(v2(5, &wave()), "mp4a flags");
+        // The optional ES fields, and the escape: object type 32 + 10.
+        let e = esds_of(&[0xE0, 0, 9, 2, b'u', b'r', 0, 7], 0x40, &[0xF9, 0x40]);
+        assert_eq!(go(v2(42, &e)), Ok(v0(6, 48000, &e)));
+        refused(v2(2, &e), "mp4a flags");
+        // An `esds` that gives no object type: not MPEG-4 audio, no config, cut descriptors.
+        for e in [
+            esds_of(&[0], 0x6B, &[0x11, 0x90]),
+            esds_of(&[0], 0x40, &[]),
+            esds_of(&[0], 0x40, &[0xF8]),
+            bx(b"esds", &[&[0; 4], &[3, 5, 0, 1, 0]]),
+            bx(b"esds", &[]),
+        ] {
+            refused(v2(2, &e), "mp4a flags");
+            assert_eq!(go(v2(0, &e)), Ok(v0(6, 48000, &e)));
+        }
+    }
+
+    #[test]
+    fn format_refused() {
+        refused(patched(v1(&wave()), 24, &[0, 0]), "mp4a channel count");
+        for rate in [0, 0xFFFF, (44100 << 16) + 1] {
+            let rate = u32::to_be_bytes(rate);
+            refused(patched(v1(&wave()), 32, &rate), "mp4a rate");
+        }
+        for channels in [0, 65536] {
+            let channels = u32::to_be_bytes(channels);
+            let e = patched(v2(0, &wave()), 48, &channels);
+            refused(e, "mp4a channel count");
+        }
+        let rate = |r: f64| go(patched(v2(0, &esds()), 40, &r.to_be_bytes()));
+        assert_eq!(rate(1.0), Ok(v0(6, 1, &esds())));
+        assert_eq!(rate(65535.0), Ok(v0(6, 65535, &esds())));
+        let bad = Err(Error::Unsupported("mp4a rate"));
+        for r in [0.0, -48000.0, 44099.5, 65536.0, 96000.0, f64::NAN] {
+            assert_eq!(rate(r), bad, "{r}");
+        }
+        assert_eq!(rate(f64::INFINITY), bad);
+    }
+}
