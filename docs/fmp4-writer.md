@@ -33,11 +33,13 @@ pub struct Av1Track<'a> {
     pub pasp: Option<&'a [u8]>, pub mdcv: Option<&'a [u8]>,
     pub clli: Option<&'a [u8]>, pub amve: Option<&'a [u8]>,   // whole boxes, copied byte for byte
     pub clap: Option<Clap>,                        // written from the values
+    pub tapt: Option<TrackAperture>,               // source tapt, scaled; written after tkhd
 }
 pub struct MovieSpec<'a> {
     pub mvhd: &'a [u8],                 // Movie::mvhd payload
     pub video: Av1Track<'a>,
     pub audio: &'a [CopiedTrack],       // copied mp4a tracks; may be empty
+    pub raw: Option<&'a RawHead>,       // source udta, meta, uuid boxes, copied byte for byte
 }
 pub struct WriteSample { pub duration: u32, pub cto: i32, pub flags: u32 }
 impl WriteSample { pub fn copy(s: &Sample) -> Self }  // duration, cto, flags (moov sample: 0 or non-sync)
@@ -46,6 +48,17 @@ pub fn video_flags(sync: bool, intra: bool, unreferenced: bool) -> u32;
 pub struct CopiedTrack { /* owned: tkhd, mdhd payloads; hdlr, entry, sgpd boxes; sbgp runs; offset edit; start */ }
 impl CopiedTrack {
     pub fn read<R: Read + Seek>(movie: &Movie, track: &Track, r: R, limits: &Limits, cancel: &AtomicBool) -> Result<Self, Error>;
+}
+
+pub struct RawHead { /* owned: whole boxes of the file, moov and each trak level */ }
+impl RawHead {
+    pub fn read<R: Read + Seek>(movie: &Movie, r: R, limits: &Limits, cancel: &AtomicBool) -> Result<Self, Error>;
+}
+
+pub struct TrackAperture { /* clef, prof, enof: version, flags, width, height */ }
+impl TrackAperture {
+    pub fn read(track: &Track) -> Result<Option<Self>, Error>;   // None without a tapt
+    pub fn scaled(self, src: (u32, u32), new: (u32, u32)) -> Result<Self, Error>; // coded sizes
 }
 
 pub struct EditCopy { pub shift: u64, pub edits: Vec<Edit> }
@@ -82,7 +95,8 @@ as the file states it (`stts`, or `trun`/`tfhd`/`trex`), which `WriteSample::cop
 - **The headers are copied**: `mvhd`, `tkhd` and `mdhd` keep every field of the source (flags,
   creation and modification times, matrix, timescales, language, next track id) except the
   duration, and `tkhd` the width and height. `hdlr` is copied whole.
-- **The writer adds no metadata** of its own: no `udta`, no software name, no timestamps.
+- **The writer adds no metadata** of its own: no `udta`, no software name, no timestamps. The
+  `udta`, `meta` and `uuid` boxes it writes are the source's, from `MovieSpec::raw`.
 
 After any `Err` the writer is spent: every later call returns `Malformed("writer")`.
 
@@ -92,9 +106,11 @@ Head:
 
 ```
 ftyp  major 'iso5', minor 0, compatible 'iso5' 'iso6' 'av01'; when a traf has an sbgp: major 'iso6', compatible 'iso6' 'av01'
+(raw) the top-level udta, meta and uuid boxes of MovieSpec::raw, in source file order
 moov
   mvhd   source payload, duration = the largest tkhd duration (version 1 only when a time needs 64 bits)
   trak   tkhd (source payload; duration; width and height; version by value)
+         tapt only when Av1Track::tapt is set (see "Track aperture")
          edts/elst only when edits is not empty (version 1 if a segment_duration needs 64 bits
                or a media_time does not fit i32)
          mdia: mdhd (source payload; duration = sum of the sample durations; version by value),
@@ -102,14 +118,17 @@ moov
                minf: vmhd (version 0, flags 1, graphicsmode and opcolor 0),
                      dinf/dref (1 entry)/'url ' (flags 1: the data is in this file),
                      stbl: stsd (1 entry), stts, stsc, stsz, stco (all empty)
+         (raw) the trak-level boxes of the source track with the video track id
   trak   per copied audio track, in MovieSpec::audio order:
          tkhd (source payload; duration), edts/elst (the offset edit) when the source has an edit,
          mdia: mdhd (source payload; duration = sum of the sample durations), hdlr (copied),
                minf: smhd (version 0, balance 0), dinf as above,
                      stbl: stsd (1 entry: the source mp4a entry, copied), stts, stsc, stsz, stco
                            (all empty), then the source sgpd boxes of stbl (copied, in order)
+         (raw) the trak-level boxes of the source track with this track id
   mvex   mehd (fragment_duration = the mvhd duration, version by value),
          trex per track (default_sample_description_index 1, other defaults 0)
+  (raw)  the moov-level boxes
 sidx  version 0 (1 when the earliest presentation time needs 64 bits), reference_ID = the video
       track id, timescale = the video mdhd timescale, first_offset 0, one reference per fragment:
       reference_type 0, referenced_size = moof + mdat bytes, subsegment_duration = the sum of the
@@ -237,6 +256,7 @@ checked to play:
 | Source | Error |
 |---|---|
 | handler other than `soun` | `Unsupported("handler")` |
+| a `tapt` in the track | `Unsupported("tapt")` |
 | other than one `stsd` entry | `Unsupported("sample entries")` |
 | an entry other than `mp4a` | `Unsupported("sample entry")` |
 | an `mp4a` whose 16-bit version at the start of the `AudioSampleEntry` is not 0 (QuickTime sound description version 1 or 2, or the 14496-12 12.2.3.2 `AudioSampleEntryV1`) | `Unsupported("mp4a version")` |
@@ -261,6 +281,70 @@ The writer copies the entry, `hdlr` and `sgpd` byte for byte, rebuilds `smhd` an
 and `sample_is_non_sync_sample` when it is not) and must have a `cto` of 0
 (`Unsupported("composition offset")`). An audio track id equal to the video's or to another
 audio track's is `Malformed("track id")` in `new`.
+
+### Raw boxes
+
+`RawHead::read(movie, r, limits, cancel)` reads, from the file `movie` was parsed from, owned
+copies of the source boxes that the copy carries byte for byte: every `udta` and `uuid`, and every
+`meta` that is not inside a `udta`, as whole boxes (header included), at three levels: the top
+level (`Movie::top`), the children of `moov` (`Movie::moov`) and the children of each `trak`
+(`Track::raw`, by source track id). Within a level the boxes keep their file order. A `meta`
+inside a `udta` is part of that `udta` and is copied once, with it. `tref` is not copied.
+
+The writer places them (with `MovieSpec::raw`):
+
+- top level: right after `ftyp`, before `moov` (also those that follow `moov` in the source);
+- `moov` level: after `mvex`, the last children of `moov`;
+- `trak` level: after `mdia`, in the written `trak` whose track id is the source id (the video
+  track and each `CopiedTrack`); the boxes of a source track that is not written are dropped.
+
+No offset in the file depends on them: every `tfhd` sets `default-base-is-moof` and `sidx` stays
+the last box of the head with `first_offset` 0, so the head only grows by their size. The writer
+does not look inside them, with one exception: a box whose 32-bit size is 0 (it runs to the end
+of its parent, so it was last there) gets its real size, since a top-level box moves in front of
+`moov`; a size past `u32` is then `Unsupported("box size")`. A `meta` whose `iloc` points at file offsets (`MetaBox::iloc_file_offset`,
+`Movie::facts`) would point at the wrong bytes in the copy; that check is the caller's.
+
+| Source | Error |
+|---|---|
+| a box past the end of `r` | `Truncated` |
+| the copies above `max_alloc` | `LimitExceeded(Alloc)` |
+| the cancel flag (checked before each box) | `Cancelled` |
+| a box of size 0 (to the end of its parent) whose real size is past `u32` | `Unsupported("box size")` |
+
+### Track aperture
+
+A QuickTime track aperture (`tapt`, track aperture mode dimensions) is a child of the video `trak`
+that holds `clef` (clean aperture), `prof` (production aperture) and `enof` (encoded pixels), each
+a FullBox with a 16.16 fixed-point width and height. `TrackAperture::read(track)` takes it from
+the parsed track (`Track::raw.tapt`; nothing is read from the file). The copy writes a `tapt`
+exactly when the source has one (`Av1Track::tapt`), right after `tkhd`, where QuickTime writes
+it, with the same children in the same order, each with its version and flags.
+
+`TrackAperture::scaled(src, new)` takes the coded sizes (width, height) of the source and of the
+copy and scales every width by `new_w / src_w` and every height by `new_h / src_h`, to the nearest
+16.16 value with a half rounding up, in `u128`:
+
+```
+v' = (2 * v * new + src) / (2 * src)
+```
+
+With `new == src` the values do not change and the `tapt` equals the source's byte for byte, for
+a source whose `tapt` and children carry explicit 32-bit sizes (the reader resolves a size of 0
+to the space left in the parent; the writer always writes the explicit size).
+Vectors: 1920x1080 to 1280x720, `clef` 1920.0 x 1080.0 (`0x07800000` x `0x04380000`) gives
+1280.0 x 720.0 (`0x05000000` x `0x02D00000`), and a width of 1916.0 (`0x077C0000`) gives
+`(2*0x077C0000*1280 + 1920) / 3840 = 0x04FD5555` (1277.333..., 83711317.33 rounded down).
+1920x1080 to 960x540 (halves): a width of `0x00000003` gives `(2*3*960 + 1920) / 3840 = 2`
+(1.5 rounded up) and a height of `0x00000001` gives `(2*1*540 + 1080) / 2160 = 1` (0.5 rounded
+up).
+
+| Source | Error |
+|---|---|
+| more than one `tapt` in the track; a `tapt` in a track whose handler is not `vide` or `pict` (`CopiedTrack::read` refuses a `tapt` in an audio track the same way) | `Unsupported("tapt")` |
+| a child other than `clef`, `prof`, `enof`, or one of them twice | `Unsupported("tapt")` |
+| a child that is not a 20-byte box (32-bit size, version and flags, width, height); a `tapt` with bytes besides its children | `Malformed("tapt")` |
+| `scaled` with a source size of 0 or a result past `u32` | `Unsupported("tapt")` |
 
 ### Earliest presentation time
 
@@ -311,9 +395,7 @@ count. The cancel flag is checked in `new`, `push`, `cut` and `finish`. See docs
 
 ## Not written yet
 
-- **Raw metadata**: `udta`, `meta` and `uuid` boxes of the source at the file, `moov` and `trak`
-  levels.
-- **`tref`, `tapt`, sample groups of `av01`, `sdtp`**: not part of the copy.
+- **`tref`, sample groups of `av01`, `sdtp`**: not part of the copy.
 
 ## Tests
 
@@ -333,7 +415,13 @@ the empty edit, decode times, durations with the last one, flags, the `sbgp` of 
 `iso6` brands, the exact bytes of an audio `traf`), and the `iso5` brands without groups; every
 `CopiedTrack::read` error, `mp4a` versions 1 and 2, `wave`, `traf`-level `sgpd`, `saiz` and
 `sdtp`, a group index above 0xFFFF and the edit lists it refuses included; the writer's audio
-errors. The unit tests also pin the audio edit rule, a lead that is not a whole number of track
+errors. The raw-box tests: a source with a top-level `uuid` and `udta`, `moov`-level `udta`
+(with a `meta` inside), `meta` and `uuid`, and `udta`/`uuid` in the video and audio `trak`,
+copied and read back through the reader, every box byte for byte by its path and in its place,
+the `meta` inside the `udta` copied once, the sample bytes and `sidx` of the copy still right;
+a box past the end of the file (`Truncated`), a top-level box of size 0 given its real size,
+`max_alloc` one byte short, cancel. The `tapt` tests: unscaled byte for byte, scaled 1920x1080 to 1280x720 and to 960x540 (the vectors above),
+every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The unit tests also pin the audio edit rule, a lead that is not a whole number of track
 ticks rounded half up included. `tests/alloc.rs` checks that 1000
 fragments cost no more heap than 10 beyond their `sidx` entries. The CI oracle rewraps the `av01`
 tracks of the corpus, with their `soun` tracks when all of them can be copied, and compares them

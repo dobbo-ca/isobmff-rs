@@ -9,7 +9,10 @@ use std::sync::atomic::AtomicBool;
 
 use crate::budget::Budget;
 use crate::write::{Out, check_av1c, colr_nclx, too_big};
-use crate::{Clap, Edit, Error, Extent, Limit, Limits, Movie, Nclx, Sample, Track, read_vec};
+use crate::{
+    ApertureDim, Clap, Edit, Error, Extent, Limit, Limits, Movie, Nclx, RawBoxes, Sample, Track,
+    read_at, read_vec,
+};
 
 /// `ftyp` when no `traf` has an `sbgp`: major brand `iso5`, minor version 0, compatible brands
 /// `iso5`, `iso6`, `av01`.
@@ -241,7 +244,8 @@ impl CopiedTrack {
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`]: `"handler"` for a handler other than `soun`; `"sample entries"`
+    /// [`Error::Unsupported`]: `"handler"` for a handler other than `soun`; `"tapt"` for a
+    /// track with a `tapt`; `"sample entries"`
     /// for other than one `stsd` entry; `"sample entry"` for an entry other than `mp4a`;
     /// `"mp4a version"` for an entry whose version field at the start of the `AudioSampleEntry`
     /// is not 0 (QuickTime sound description version 1 or 2, or the ISO/IEC 14496-12 12.2.3.2
@@ -269,6 +273,9 @@ impl CopiedTrack {
         budget.check_cancel()?;
         if track.handler.0 != *b"soun" {
             return Err(Error::Unsupported("handler"));
+        }
+        if !track.raw.tapt.is_empty() {
+            return Err(Error::Unsupported("tapt"));
         }
         for (kind, _) in &track.other_boxes {
             if let Some(name) = NOT_COPIED.iter().find(|n| n.as_bytes() == kind.0) {
@@ -492,6 +499,196 @@ fn runs_from(
     (i, used)
 }
 
+/// The `udta`, `meta` and `uuid` boxes of a source, owned, for a [`MovieWriter`] that copies them
+/// byte for byte ([`MovieSpec::raw`]): whole boxes, in file order, by level. A `meta` inside a
+/// `udta` goes with its `udta`, once. The writer puts the top-level boxes between `ftyp` and
+/// `moov`, the `moov` children after `mvex` and the `trak` children after the `mdia` of the
+/// written track with the same source track id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawHead {
+    top: Vec<u8>,
+    moov: Vec<u8>,
+    /// Per source track id, its `trak` children.
+    traks: Vec<(u32, Vec<u8>)>,
+}
+
+impl RawHead {
+    /// Reads the raw boxes that `movie` lists ([`Movie::top`], [`Movie::moov`] and each
+    /// [`Track::raw`]: every `udta` and `uuid`, and every `meta` that is not in a `udta`) from
+    /// `r`, the file it was parsed from. Limits: `max_alloc` (every byte copied and the list of
+    /// extents), cancel (per box). A box whose size field is 0 (to the end of its parent) gets
+    /// its real size, as a top-level box moves in front of `moov`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Truncated`] for a box past the end of `r`; [`Error::Unsupported`] `"box size"`
+    /// for a box of size 0 whose real size is past `u32`; [`Error::Io`] from the reader;
+    /// [`Error::LimitExceeded`] `Alloc`; [`Error::OutOfMemory`]; [`Error::Cancelled`].
+    pub fn read<R: Read + Seek>(
+        movie: &Movie,
+        mut r: R,
+        limits: &Limits,
+        cancel: &AtomicBool,
+    ) -> Result<Self, Error> {
+        let budget = Budget::new(limits, cancel);
+        budget.check_cancel()?;
+        let top = raw_level(&mut r, &budget, &movie.top)?;
+        let moov = raw_level(&mut r, &budget, &movie.moov)?;
+        let mut traks = budget.vec(movie.tracks.len())?;
+        for t in &movie.tracks {
+            traks.push((t.id, raw_level(&mut r, &budget, &t.raw)?));
+        }
+        Ok(Self { top, moov, traks })
+    }
+
+    /// The `trak` children of source track `id`; empty for none.
+    fn trak(&self, id: u32) -> &[u8] {
+        self.traks
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+/// The whole `udta`, `uuid` and `meta` (not in a `udta`) boxes of one level, in file order.
+fn raw_level<R: Read + Seek>(
+    r: &mut R,
+    budget: &Budget<'_>,
+    raw: &RawBoxes,
+) -> Result<Vec<u8>, Error> {
+    let n = raw
+        .udta
+        .len()
+        .saturating_add(raw.uuid.len())
+        .saturating_add(raw.meta.len());
+    let mut at: Vec<Extent> = budget.vec(n)?;
+    at.extend(raw.udta.iter().chain(&raw.uuid).copied());
+    at.extend(raw.meta.iter().filter(|m| !m.in_udta).map(|m| m.whole));
+    at.sort_unstable_by_key(|e| e.offset);
+    let total = at
+        .iter()
+        .try_fold(0u64, |s, e| s.checked_add(e.length))
+        .and_then(|t| usize::try_from(t).ok())
+        .ok_or_else(too_big)?;
+    let mut out = budget.vec::<u8>(total)?;
+    for e in &at {
+        budget.check_cancel()?;
+        let start = out.len();
+        let end = usize::try_from(e.length)
+            .ok()
+            .and_then(|n| n.checked_add(start))
+            .ok_or_else(too_big)?;
+        out.resize(end, 0);
+        let b = out.get_mut(start..).ok_or_else(too_big)?;
+        read_at(r, e.offset, b)?;
+        // A size of 0 (to the end of the parent) holds only where the box was last: write its
+        // real size.
+        if let Some(s) = b.first_chunk_mut::<4>().filter(|s| **s == [0; 4]) {
+            *s = u32::try_from(e.length)
+                .map_err(|_| Error::Unsupported("box size"))?
+                .to_be_bytes();
+        }
+    }
+    budget.release(n.saturating_mul(size_of::<Extent>()));
+    Ok(out)
+}
+
+/// A QuickTime track aperture (`tapt`) of the source video track, for [`Av1Track::tapt`]: its
+/// `clef`, `prof` and `enof` children in source order, each with its version, flags, width and
+/// height (16.16 fixed point). The writer writes it right after `tkhd`, where QuickTime puts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackAperture {
+    dims: [Option<ApertureDim>; 3],
+}
+
+impl TrackAperture {
+    /// The `tapt` of `track` ([`Track::raw`]); `None` without one. It reads nothing from the
+    /// file and allocates nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] `"tapt"` for more than one `tapt`, a `tapt` in a track whose
+    /// handler is not `vide` or `pict`, a child other than `clef`, `prof` or `enof`, or one of
+    /// them twice; [`Error::Malformed`] `"tapt"` for a child that is not a 20-byte box (32-bit
+    /// size, version and flags, width, height) or a `tapt` that holds more than its children.
+    pub fn read(track: &Track) -> Result<Option<Self>, Error> {
+        const NO: Error = Error::Unsupported("tapt");
+        const BAD: Error = Error::Malformed("tapt");
+        let t = match track.raw.tapt.as_slice() {
+            [] => return Ok(None),
+            [t] => t,
+            _ => return Err(NO),
+        };
+        if !matches!(&track.handler.0, b"vide" | b"pict") {
+            return Err(NO);
+        }
+        let mut dims: [Option<ApertureDim>; 3] = [None; 3];
+        for (i, c) in t.children.iter().enumerate() {
+            let again = t.children.iter().take(i).any(|p| p.kind == c.kind);
+            if again || !matches!(&c.kind.0, b"clef" | b"prof" | b"enof") {
+                return Err(NO);
+            }
+            if c.whole.length != 20 || c.dims.is_none() {
+                return Err(BAD);
+            }
+            *dims.get_mut(i).ok_or(NO)? = Some(*c);
+        }
+        let n = u64::try_from(t.children.len()).map_err(|_| BAD)?;
+        if n.checked_mul(20).and_then(|b| b.checked_add(8)) != Some(t.whole.length) {
+            return Err(BAD);
+        }
+        Ok(Some(Self { dims }))
+    }
+
+    /// The aperture of a copy whose coded size is `new` (width, height) where the source's is
+    /// `src`: each width is scaled by `new.0 / src.0` and each height by `new.1 / src.1`, to the
+    /// nearest 16.16 value, a half rounding up: `v' = (2 * v * new + src) / (2 * src)`. With
+    /// `new == src` nothing changes. A 1920x1080 source copied at 1280x720: `clef` 1920.0 x
+    /// 1080.0 becomes 1280.0 x 720.0.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] `"tapt"` for a source size of 0 or a result past `u32`.
+    pub fn scaled(mut self, src: (u32, u32), new: (u32, u32)) -> Result<Self, Error> {
+        for d in self.dims.iter_mut().flatten() {
+            if let Some((_, _, w, h)) = &mut d.dims {
+                *w = scale(*w, new.0, src.0)?;
+                *h = scale(*h, new.1, src.1)?;
+            }
+        }
+        Ok(self)
+    }
+
+    /// Writes the `tapt` box and its children.
+    fn write(&self, o: &mut Out) -> Result<(), Error> {
+        let tapt = o.open(b"tapt");
+        for d in self.dims.iter().flatten() {
+            if let Some((version, flags, w, h)) = d.dims {
+                let at = o.open(&d.kind.0);
+                let [_, f0, f1, f2] = flags.to_be_bytes();
+                o.bytes(&[version, f0, f1, f2]);
+                o.u32(w);
+                o.u32(h);
+                o.close(at)?;
+            }
+        }
+        o.close(tapt)
+    }
+}
+
+/// `v * new / src` rounded half up: `(2 * v * new + src) / (2 * src)`.
+fn scale(v: u32, new: u32, src: u32) -> Result<u32, Error> {
+    let src = u128::from(src);
+    u128::from(v)
+        .checked_mul(u128::from(new))
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_add(src))
+        .and_then(|n| n.checked_div(src.checked_mul(2)?))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(Error::Unsupported("tapt"))
+}
+
 /// The headers of a track that the writer copies from the source, with their durations written
 /// anew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,6 +736,9 @@ pub struct Av1Track<'a> {
     pub amve: Option<&'a [u8]>,
     /// A `clap` box, written from these values.
     pub clap: Option<Clap>,
+    /// The source `tapt` ([`TrackAperture::read`]), scaled to the coded size of the copy
+    /// ([`TrackAperture::scaled`]); written after `tkhd`. `None` writes no `tapt`.
+    pub tapt: Option<TrackAperture>,
 }
 
 /// What a [`MovieWriter`] writes in the head.
@@ -552,6 +752,8 @@ pub struct MovieSpec<'a> {
     /// The audio tracks copied from the source, after the video track in `moov` and in each
     /// `moof`. Their track ids differ from the video's and from each other.
     pub audio: &'a [CopiedTrack],
+    /// The source `udta`, `meta` and `uuid` boxes, copied byte for byte; `None` copies none.
+    pub raw: Option<&'a RawHead>,
 }
 
 /// One sample for [`MovieWriter::push`].
@@ -996,8 +1198,10 @@ impl Audio<'_> {
 ///         clli: None,
 ///         amve: None,
 ///         clap: None,
+///         tapt: None,
 ///     },
 ///     audio: &[],
+///     raw: None,
 /// };
 /// let cancel = AtomicBool::new(false);
 /// let mut w = MovieWriter::new(Vec::new(), &spec, &Limits::default(), &cancel)?;
@@ -1465,6 +1669,15 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             }
             cap = cap.checked_add(HEAD_FIXED).ok_or_else(too_big)?;
         }
+        let raw = self.spec.raw;
+        if let Some(r) = raw {
+            for b in [&r.top, &r.moov]
+                .into_iter()
+                .chain(r.traks.iter().map(|(_, b)| b))
+            {
+                cap = cap.checked_add(b.len()).ok_or_else(too_big)?;
+            }
+        }
         self.budget.charge(cap)?;
         let mut o = Out::with_cap(cap)?;
 
@@ -1473,10 +1686,16 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         } else {
             o.bytes(&FTYP);
         }
+        if let Some(r) = raw {
+            o.bytes(&r.top);
+        }
         let moov = o.open(b"moov");
         mvhd.write(&mut o, longest, None)?;
         let trak = o.open(b"trak");
         tkhd.write(&mut o, track, Some((v.width, v.height)))?;
+        if let Some(t) = &v.tapt {
+            t.write(&mut o)?;
+        }
         if !h.edits.is_empty() {
             edts(&mut o, h.edits)?;
         }
@@ -1498,6 +1717,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         o.close(stbl)?;
         o.close(minf)?;
         o.close(mdia)?;
+        o.bytes(raw.map(|r| r.trak(self.track_id)).unwrap_or_default());
         o.close(trak)?;
         for a in &self.audio {
             self.audio_trak(&mut o, a)?;
@@ -1515,6 +1735,9 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             o.close(at)?;
         }
         o.close(mvex)?;
+        if let Some(r) = raw {
+            o.bytes(&r.moov);
+        }
         o.close(moov)?;
 
         let wide = ept > u64::from(u32::MAX);
@@ -1578,6 +1801,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         o.close(stbl)?;
         o.close(minf)?;
         o.close(mdia)?;
+        o.bytes(self.spec.raw.map(|r| r.trak(t.id)).unwrap_or_default());
         o.close(trak)
     }
 
