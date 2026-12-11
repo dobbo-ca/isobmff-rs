@@ -12,7 +12,7 @@
 #                            synthetic source (rawsrc, examples/rawbox.rs) with uuid, moov/udta,
 #                            moov/meta, trak/udta and trak/tapt must keep them in its rewrap byte for
 #                            byte, with the same ffprobe tags (gate 8f); an MP4 with a
-#                            time code track made from the first mix must keep its tmcd packets and
+#                            time code track made by ffmpeg must keep its tmcd packets and
 #                            video timecode tag (8g) and the hdlr box of every track (8h); the report
 #                            is summary.md and fmp4.diff; the caller writes `status` (0 only when
 #                            every gate passed)
@@ -110,13 +110,15 @@ rawcheck() {
   diff $W/raw/a.tags $W/raw/b.tags
 }
 
-# tcsrc: the time code source of gates 8g and 8h: the first mixed file (av01 + AAC) stream-copied
-# into an MP4 with a time code (ffmpeg writes a `tmcd` track and the video `tref`). It is
+# tcsrc: the time code source of gates 8g and 8h: a 2 s av01 and AAC file made by ffmpeg (testsrc2,
+# sine), then stream-copied into an MP4 with a time code (ffmpeg writes a `tmcd` track and the video
+# `tref`). Not a corpus file: ffprobe gave no timecode tag for the one made from the first mix. It is
 # listed under the name tc__timecode.mp4 (the rewrap's name). Prints "name<TAB>path".
 tcsrc() {
   mkdir -p $W/tc
-  IFS=$tab read -r n f < $W/mixed || return 0
-  ffmpeg -nostdin -v error -y -i "$f" -map 0 -c copy -timecode 01:00:00:00 -f mp4 $W/tc/tc.mp4 \
+  ffmpeg -nostdin -v error -y -f lavfi -i testsrc2=s=320x180:r=25:d=2 -f lavfi -i sine=r=48000:d=2 \
+    -c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p -c:a aac $W/tc/src.mp4 2>> $W/tc/log || return 0
+  ffmpeg -nostdin -v error -y -i $W/tc/src.mp4 -map 0 -c copy -timecode 01:00:00:00 -f mp4 $W/tc/tc.mp4 \
     2>> $W/tc/log && printf 'tc__timecode.mp4\t%s\n' $W/tc/tc.mp4
 }
 

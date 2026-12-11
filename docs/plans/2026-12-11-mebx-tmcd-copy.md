@@ -116,7 +116,7 @@
 - Modify: `examples/fmp4w.rs`, `tests/parity/fmp4.sh`, `docs/parity.md`
 
 - [ ] **Step 1.** `fmp4w`: copy `meta` and `tmcd` tracks too (all copied tracks in source `trak` order, or none when one fails, as for `soun`); pass the `RawHead` so `tref` is written.
-- [ ] **Step 2.** `fmp4.sh`: one mix gets a time code track (`ffmpeg -timecode 01:00:00:00`, stream copy, MP4: ffmpeg refuses AV1 in `.mov`). Gate: ffprobe reads the same `tmcd` packets from the source and the rewrap; the `tmcd` tag of the video stream is the same; the `hdlr` box bytes of each track are the same (compare the boxes, not `handler_name`: FFmpeg keeps the Pascal length byte of a QuickTime `hdlr` name when the major brand is not `qt  `).
+- [ ] **Step 2.** `fmp4.sh`: a small ffmpeg-made file gets a time code track (`ffmpeg -timecode 01:00:00:00`, stream copy, MP4: ffmpeg refuses AV1 in `.mov`). Gate: ffprobe reads the same `tmcd` packets from the source and the rewrap; the `tmcd` tag of the video stream is the same; the `hdlr` box bytes of each track are the same (compare the boxes, not `handler_name`: FFmpeg keeps the Pascal length byte of a QuickTime `hdlr` name when the major brand is not `qt  `).
 - [ ] **Step 3.** `docs/parity.md`: the new gate line.
 - [ ] **Step 4: Commit** `parity: tmcd track and tref in the fmp4 rewrap`.
 
