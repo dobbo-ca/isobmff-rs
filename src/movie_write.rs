@@ -213,18 +213,22 @@ struct Group {
     runs: Vec<(u32, u32)>,
 }
 
-/// An `mp4a` audio track of the source, read for a [`MovieWriter`] that copies it: owned copies
-/// of its `tkhd` and `mdhd` payloads, its `hdlr` and sample entry (whole boxes), the `sgpd` boxes
-/// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edit as an offset edit and the
-/// decode time of its first sample. The writer writes the headers with new durations, the entry,
-/// `hdlr` and `sgpd` byte for byte, the offset edit, and one `sbgp` per grouping type in each
-/// `traf`, cut from the source runs by sample number.
+/// A track copied from the source, read for a [`MovieWriter`] that copies it: `mp4a` audio,
+/// `mebx` timed metadata (handler `meta`) or `tmcd` time code (handler `tmcd`). It holds owned
+/// copies of its `tkhd` and `mdhd` payloads, its `hdlr` and sample entry (whole boxes), for a
+/// `meta` or `tmcd` track its media header (`gmhd`, `nmhd` or `sthd`, whole), the `sgpd` boxes
+/// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edit and the decode time of its
+/// first sample. The writer writes the headers with new durations, the entry, `hdlr`, media
+/// header and `sgpd` byte for byte, the edit, and one `sbgp` per grouping type in each `traf`,
+/// cut from the source runs by sample number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopiedTrack {
     id: u32,
     tkhd: Vec<u8>,
     mdhd: Vec<u8>,
     hdlr: Vec<u8>,
+    /// The `minf` media header of a `meta` or `tmcd` track; `None` for audio (`smhd` is written).
+    mhd: Option<Vec<u8>>,
     entry: Vec<u8>,
     sgpd: Vec<u8>,
     groups: Vec<Group>,
@@ -233,20 +237,35 @@ pub struct CopiedTrack {
 }
 
 impl CopiedTrack {
-    /// Reads `track` (handler `soun`, one `mp4a` sample entry) of `movie` from `r`, the file it
-    /// was parsed from. It reads the header boxes, the entry, the `sgpd` and `sbgp` boxes of
-    /// `stbl` and the first sample. Limits: `max_alloc` (every copy; the first-sample walk has
-    /// its own), cancel.
+    /// Reads `track` (handler `soun` with one `mp4a` sample entry, `meta` with one `mebx` entry
+    /// or `tmcd` with one `tmcd` entry) of `movie` from `r`, the file it was parsed from. It
+    /// reads the header boxes, the entry, the media header of a `meta` or `tmcd` track, the
+    /// `sgpd` and `sbgp` boxes of `stbl` and the samples: a `meta` or `tmcd` track walks every
+    /// sample (O(samples), cancel checked), an audio track reads the first. Limits: `max_alloc`
+    /// (every copy; the sample walk has its own), cancel.
     ///
-    /// The copy's edit list is at most one offset edit: `segment_duration` 0 (to the end of the
-    /// media), rate 1, the source `media_time`. A source empty edit is not copied: its
-    /// duration, in the track timescale rounded half up, is added to every decode time instead.
+    /// The copy's edit list is at most one offset edit: rate 1, the source `media_time`. A source
+    /// empty edit is not copied: its duration, in the track timescale rounded half up, is added
+    /// to every decode time instead. For audio `segment_duration` is 0 (to the end of the
+    /// media). For a `meta` or `tmcd` track it keeps the source length: `segment_duration` is
+    /// the source edit's plus the source empty edit's (0 stays 0), and a source edit that is
+    /// longer than its media (the media ends at least one `mvhd` tick before the edit) is
+    /// `"edit list"`.
+    ///
+    /// A `meta` or `tmcd` track may hold only these boxes besides the ones it is rebuilt from:
+    /// exactly one of `gmhd`, `nmhd` and `sthd`, and `dinf`, `hdlr`, `sgpd`, `sbgp`, `udta`,
+    /// `meta`, `uuid` and `tref`. `gmhd` is not an ISO/IEC 14496-12 media header; it is copied as
+    /// QuickTime writes it.
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`]: `"handler"` for a handler other than `soun`; `"tapt"` for a
-    /// track with a `tapt`; `"sample entries"`
-    /// for other than one `stsd` entry; `"sample entry"` for an entry other than `mp4a`;
+    /// [`Error::Unsupported`]: `"handler"` for a handler other than `soun`, `meta` or `tmcd`;
+    /// `"tapt"` for a track with a `tapt`; `"sample entries"` for an audio track with other than
+    /// one `stsd` entry, `"track entries"` for the same in a `meta` or `tmcd` track;
+    /// `"sample entry"` for an audio entry other than `mp4a`, `"track entry"` for a `meta` entry
+    /// other than `mebx` or a `tmcd` entry other than `tmcd`; `"track box"` for a `meta` or
+    /// `tmcd` track with a box outside the list above, in another parent, or without exactly one
+    /// media header;
     /// `"mp4a version"` for an entry whose version field at the start of the `AudioSampleEntry`
     /// is not 0 (QuickTime sound description version 1 or 2, or the ISO/IEC 14496-12 12.2.3.2
     /// `AudioSampleEntryV1`); `"wave"` for an entry with a `wave` child; `"sdtp"`, `"padb"`,
@@ -254,12 +273,14 @@ impl CopiedTrack {
     /// its `traf` boxes; `"fragment sample groups"` for an `sgpd` or `sbgp` in a `traf`;
     /// `"group index"` for an `sbgp` `group_description_index` above 0xFFFF; `"edit list"` for
     /// a source edit list other than none, one edit or an empty edit and one edit, all of rate 1
-    /// with a last `media_time` of 0 or more; `"timing"` for an `mvhd` timescale of 0 (with or
-    /// without an edit list), a lead past `u64` or a first decode time below 0.
+    /// with a last `media_time` of 0 or more (and for a `meta` or `tmcd` track, an edit longer
+    /// than its media); `"timing"` for an `mdhd` timescale of 0, an `mvhd` timescale of 0 (with
+    /// or without an edit list), a lead past `u64`, a `segment_duration` that does not fit, a
+    /// decode end past `u64` or a first decode time below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
     /// `"mp4a"` for an entry that is not one whole box, `"sbgp"` for an `sbgp` that is not one
     /// whole box of version 0 or 1 whose runs fit or that covers more samples than the track
-    /// has. Those of [`Track::samples`] for the first sample; [`Error::Truncated`],
+    /// has. Those of [`Track::samples`] for the samples read; [`Error::Truncated`],
     /// [`Error::Io`] from the reader; [`Error::LimitExceeded`] `Alloc`; [`Error::OutOfMemory`];
     /// [`Error::Cancelled`].
     pub fn read<R: Read + Seek>(
@@ -271,9 +292,12 @@ impl CopiedTrack {
     ) -> Result<Self, Error> {
         let budget = Budget::new(limits, cancel);
         budget.check_cancel()?;
-        if track.handler.0 != *b"soun" {
-            return Err(Error::Unsupported("handler"));
-        }
+        let (audio, entry_kind, [many, wrong]) = match &track.handler.0 {
+            b"soun" => (true, b"mp4a", ["sample entries", "sample entry"]),
+            b"meta" => (false, b"mebx", ["track entries", "track entry"]),
+            b"tmcd" => (false, b"tmcd", ["track entries", "track entry"]),
+            _ => return Err(Error::Unsupported("handler")),
+        };
         if !track.raw.tapt.is_empty() {
             return Err(Error::Unsupported("tapt"));
         }
@@ -290,13 +314,47 @@ impl CopiedTrack {
             return Err(Error::Unsupported("fragment sample groups"));
         }
         let [entry] = track.entries.as_slice() else {
-            return Err(Error::Unsupported("sample entries"));
+            return Err(Error::Unsupported(many));
         };
-        if entry.kind.0 != *b"mp4a" {
-            return Err(Error::Unsupported("sample entry"));
+        if entry.kind.0 != *entry_kind {
+            return Err(Error::Unsupported(wrong));
+        }
+        if track.timescale == 0 {
+            return Err(TIMING);
+        }
+        let mut header = None;
+        if !audio {
+            const BOX: Error = Error::Unsupported("track box");
+            // Each box only where the copy writes it: the media header, `dinf` and the data
+            // handler in `minf`, the sample groups in `stbl`, the raw boxes and `tref` in `trak`.
+            if track.other_parents.len() != track.other_boxes.len() {
+                return Err(BOX);
+            }
+            for ((kind, e), parent) in track.other_boxes.iter().zip(&track.other_parents) {
+                match (&kind.0, &parent.0) {
+                    (b"gmhd" | b"nmhd" | b"sthd", b"minf") => {
+                        if header.replace(*e).is_some() {
+                            return Err(BOX);
+                        }
+                    }
+                    (b"dinf" | b"hdlr", b"minf")
+                    | (b"sgpd" | b"sbgp", b"stbl")
+                    | (b"udta" | b"meta" | b"uuid" | b"tref", b"trak") => {}
+                    _ => return Err(BOX),
+                }
+            }
+            if header.is_none() {
+                return Err(BOX);
+            }
         }
         let entry = read_extent(&mut r, &budget, entry.range)?;
-        check_mp4a(&entry)?;
+        if audio {
+            check_mp4a(&entry)?;
+        }
+        let mhd = match header {
+            Some(e) => Some(read_extent(&mut r, &budget, e)?),
+            None => None,
+        };
         let tkhd = read_extent(&mut r, &budget, track.tkhd)?;
         time_box(b"tkhd", "tkhd", &tkhd, 8, 60)?;
         let mdhd = read_extent(&mut r, &budget, track.mdhd)?;
@@ -327,10 +385,25 @@ impl CopiedTrack {
                 _ => {}
             }
         }
-        let (edit, lead) = audio_edit(&track.edits, track.timescale, movie.timescale)?;
-        let start = match track.samples(&mut r, limits, cancel).next() {
-            Some(s) => u64::try_from(s?.dts).map_err(|_| TIMING)?,
-            None => 0,
+        let (edit, lead, start) = if audio {
+            let (edit, lead) = track_edit(&track.edits, track.timescale, movie.timescale, None)?;
+            let start = match track.samples(&mut r, limits, cancel).next() {
+                Some(s) => u64::try_from(s?.dts).map_err(|_| TIMING)?,
+                None => 0,
+            };
+            (edit, lead, start)
+        } else {
+            let mut start = None;
+            let mut end = 0u64;
+            for s in track.samples(&mut r, limits, cancel) {
+                let s = s?;
+                let dts = u64::try_from(s.dts).map_err(|_| TIMING)?;
+                end = dts.checked_add(u64::from(s.duration)).ok_or(TIMING)?;
+                start = start.or(Some(dts));
+            }
+            let ts = track.timescale;
+            let (edit, lead) = track_edit(&track.edits, ts, movie.timescale, Some(end))?;
+            (edit, lead, start.unwrap_or(0))
         };
         let start = start.checked_add(lead).ok_or(TIMING)?;
         Ok(Self {
@@ -338,6 +411,7 @@ impl CopiedTrack {
             tkhd,
             mdhd,
             hdlr,
+            mhd,
             entry,
             sgpd,
             groups,
@@ -347,13 +421,25 @@ impl CopiedTrack {
     }
 }
 
-/// The audio edit of a copy and the lead added to its decode times, from the source edit list in
-/// the `mvhd` timescale `mvhd_ts`: an audio track carries at most one offset edit
-/// (`segment_duration` 0, rate 1, the source `media_time`) and no empty edit; a source empty edit
-/// of `d` becomes a lead of `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)` ticks of the track timescale
-/// `ts` (`d * ts / mvhd_ts` rounded half up, as [`copy_edits`] does for video). The end of the
-/// source edit is not kept: the offset edit runs to the end of the media.
-fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(Option<Edit>, u64), Error> {
+/// The edit of a copied track and the lead added to its decode times, from the source edit list
+/// in the `mvhd` timescale `mvhd_ts`: a copy carries at most one offset edit (rate 1, the source
+/// `media_time`) and no empty edit; a source empty edit of `d` becomes a lead of
+/// `(2 * d * ts + mvhd_ts) / (2 * mvhd_ts)` ticks of the track timescale `ts` (`d * ts /
+/// mvhd_ts` rounded half up, as [`copy_edits`] does for video).
+///
+/// - `end` `None`: the end of the source edit is not kept; `segment_duration` is 0 and the edit
+///   runs to the end of the media.
+/// - `end` `Some(end)`, the decode end of the last sample in `ts` ticks (0 without samples): the
+///   edit keeps the source length. A source `segment_duration` `seg` of 0 stays 0; else the
+///   media from `media_time` to `end` must reach past `seg - 1` ticks of `mvhd_ts`, or the
+///   edit is `Unsupported("edit list")`, and `segment_duration` is `seg` plus the source empty
+///   edit.
+fn track_edit(
+    source: &[Edit],
+    ts: u32,
+    mvhd_ts: u32,
+    end: Option<u64>,
+) -> Result<(Option<Edit>, u64), Error> {
     const SHAPE: Error = Error::Unsupported("edit list");
     if mvhd_ts == 0 {
         return Err(TIMING);
@@ -372,8 +458,25 @@ fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(Option<Edit>, u
     if lead > 0 && last.media_time > 0 {
         return Err(EMPTY_WITH_MEDIA_TIME);
     }
+    let segment_duration = match end {
+        Some(end) if last.segment_duration > 0 => {
+            let seg = last.segment_duration;
+            let media_time = u64::try_from(last.media_time).map_err(|_| SHAPE)?;
+            let covered = u128::from(end.saturating_sub(media_time))
+                .checked_mul(u128::from(mvhd_ts))
+                .ok_or(TIMING)?;
+            let needed = u128::from(seg.saturating_sub(1))
+                .checked_mul(u128::from(ts))
+                .ok_or(TIMING)?;
+            if covered <= needed {
+                return Err(SHAPE);
+            }
+            seg.checked_add(empty).ok_or(TIMING)?
+        }
+        _ => 0,
+    };
     let edit = Edit {
-        segment_duration: 0,
+        segment_duration,
         ..*last
     };
     Ok((Some(edit), lead))
@@ -499,17 +602,20 @@ fn runs_from(
     (i, used)
 }
 
-/// The `udta`, `meta` and `uuid` boxes of a source, owned, for a [`MovieWriter`] that copies them
-/// byte for byte ([`MovieSpec::raw`]): whole boxes, in file order, by level. A `meta` inside a
-/// `udta` goes with its `udta`, once. The writer puts the top-level boxes between `ftyp` and
-/// `moov`, the `moov` children after `mvex` and the `trak` children after the `mdia` of the
-/// written track with the same source track id.
+/// The `udta`, `meta` and `uuid` boxes of a source, and the `tref` of each track, owned, for a
+/// [`MovieWriter`] that copies them byte for byte ([`MovieSpec::raw`]): whole boxes, in file
+/// order, by level. A `meta` inside a `udta` goes with its `udta`, once. The writer puts the
+/// top-level boxes between `ftyp` and `moov`, the `moov` children after `mvex` and the `trak`
+/// children after the `mdia` of the written track with the same source track id. The `tref` of
+/// a track goes after its `tkhd`, `tapt` and `edts` and before its `mdia`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawHead {
     top: Vec<u8>,
     moov: Vec<u8>,
     /// Per source track id, its `trak` children.
     traks: Vec<(u32, Vec<u8>)>,
+    /// Per source track id, its `tref` box; empty for none.
+    trefs: Vec<(u32, Vec<u8>)>,
 }
 
 impl RawHead {
@@ -517,13 +623,18 @@ impl RawHead {
     /// [`Track::raw`]: every `udta` and `uuid`, and every `meta` that is not in a `udta`) from
     /// `r`, the file it was parsed from. Limits: `max_alloc` (every byte copied and the list of
     /// extents), cancel (per box). A box whose size field is 0 (to the end of its parent) gets
-    /// its real size, as a top-level box moves in front of `moov`.
+    /// its real size, as a top-level box moves in front of `moov`. It also reads the `tref` of
+    /// each track as a whole box.
     ///
     /// # Errors
     ///
     /// [`Error::Truncated`] for a box past the end of `r`; [`Error::Unsupported`] `"box size"`
-    /// for a box of size 0 whose real size is past `u32`; [`Error::Io`] from the reader;
-    /// [`Error::LimitExceeded`] `Alloc`; [`Error::OutOfMemory`]; [`Error::Cancelled`].
+    /// for a box of size 0 whose real size is past `u32`, `"tref"` for a track with more than
+    /// one `tref`, `"tref id"` for a `tref` id other than 0 that is not the id of a track of
+    /// `movie`; [`Error::Malformed`] `"tref"` for a `tref` that is not one whole box with a
+    /// 32-bit size, or whose child is not a whole box with a 32-bit size of at least 8 and a
+    /// payload of whole 32-bit ids; [`Error::Io`] from the reader; [`Error::LimitExceeded`]
+    /// `Alloc`; [`Error::OutOfMemory`]; [`Error::Cancelled`].
     pub fn read<R: Read + Seek>(
         movie: &Movie,
         mut r: R,
@@ -535,10 +646,29 @@ impl RawHead {
         let top = raw_level(&mut r, &budget, &movie.top)?;
         let moov = raw_level(&mut r, &budget, &movie.moov)?;
         let mut traks = budget.vec(movie.tracks.len())?;
+        let mut trefs = budget.vec(movie.tracks.len())?;
+        let mut ids: Vec<u32> = budget.vec(movie.tracks.len())?;
+        ids.extend(movie.tracks.iter().map(|t| t.id));
+        ids.sort_unstable();
         for t in &movie.tracks {
             traks.push((t.id, raw_level(&mut r, &budget, &t.raw)?));
+            let tref = match t.raw.tref.as_slice() {
+                [] => Vec::new(),
+                [e] => read_extent(&mut r, &budget, *e)?,
+                _ => return Err(Error::Unsupported("tref")),
+            };
+            if !tref.is_empty() && !tref_known(&budget, &tref, &ids)? {
+                return Err(Error::Unsupported("tref id"));
+            }
+            trefs.push((t.id, tref));
         }
-        Ok(Self { top, moov, traks })
+        free(&budget, &mut ids);
+        Ok(Self {
+            top,
+            moov,
+            traks,
+            trefs,
+        })
     }
 
     /// The `trak` children of source track `id`; empty for none.
@@ -549,6 +679,51 @@ impl RawHead {
             .map(|(_, b)| b.as_slice())
             .unwrap_or_default()
     }
+
+    /// The `tref` box of source track `id`; empty for none.
+    fn tref(&self, id: u32) -> &[u8] {
+        self.trefs
+            .iter()
+            .find(|(i, _)| *i == id)
+            .map(|(_, b)| b.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+/// Checks the `tref` box `b` (whole, 32-bit size; each child a whole box with a 32-bit size of
+/// at least 8 and a payload of whole 32-bit ids) and tells whether every id of it that is not 0
+/// is in `known` (sorted). It stops at the first id that is not; cancel is checked per child and
+/// every 4096 ids.
+fn tref_known(budget: &Budget<'_>, b: &[u8], known: &[u32]) -> Result<bool, Error> {
+    const BAD: Error = Error::Malformed("tref");
+    check_box(b"tref", b, "tref")?;
+    let mut rest = b.get(8..).ok_or(BAD)?;
+    let mut seen = 0usize;
+    while !rest.is_empty() {
+        budget.check_cancel()?;
+        let size = rest
+            .first_chunk::<4>()
+            .map(|s| u32::from_be_bytes(*s))
+            .ok_or(BAD)?;
+        let size = usize::try_from(size).map_err(|_| BAD)?;
+        let child = rest.get(..size).filter(|_| size >= 8).ok_or(BAD)?;
+        let (ids, extra) = child.get(8..).ok_or(BAD)?.as_chunks::<4>();
+        if !extra.is_empty() {
+            return Err(BAD);
+        }
+        for w in ids {
+            seen = seen.saturating_add(1);
+            if seen.is_multiple_of(4096) {
+                budget.check_cancel()?;
+            }
+            let n = u32::from_be_bytes(*w);
+            if n != 0 && known.binary_search(&n).is_err() {
+                return Ok(false);
+            }
+        }
+        rest = rest.get(size..).ok_or(BAD)?;
+    }
+    Ok(true)
 }
 
 /// The whole `udta`, `uuid` and `meta` (not in a `udta`) boxes of one level, in file order.
@@ -749,10 +924,12 @@ pub struct MovieSpec<'a> {
     pub mvhd: &'a [u8],
     /// The video track.
     pub video: Av1Track<'a>,
-    /// The audio tracks copied from the source, after the video track in `moov` and in each
-    /// `moof`. Their track ids differ from the video's and from each other.
+    /// The tracks copied from the source (audio, `mebx` and `tmcd`), after the video track in
+    /// `moov`, `mvex` and each `moof`, in this order: the caller gives them in source `trak`
+    /// order. Their track ids differ from the video's and from each other.
     pub audio: &'a [CopiedTrack],
-    /// The source `udta`, `meta` and `uuid` boxes, copied byte for byte; `None` copies none.
+    /// The source `udta`, `meta` and `uuid` boxes and the `tref` of each track, copied byte for
+    /// byte; `None` copies none and writes no `tref` on any track, the video's included.
     pub raw: Option<&'a RawHead>,
 }
 
@@ -1269,7 +1446,9 @@ impl<'a, W: Write> MovieWriter<'a, W> {
     /// handler `vide` or `pict` (`"hdlr"`), an `av1C` payload shorter than 4 bytes or not
     /// starting with `0x81` (`"av1C"`), an entry width or height of 0 (`"av01"`), and a `pasp`,
     /// `mdcv`, `clli` or `amve` that is not one whole box of its type (its name), an audio track
-    /// id equal to the video's or another audio track's (`"track id"`);
+    /// id equal to the video's or another audio track's (`"track id"`), a `tref` of a written
+    /// track with an id other than 0 that is not the id of a written track (`"tref id"`), a
+    /// `tref` that is not whole (`"tref"`);
     /// [`Error::Unsupported`] `timing` for a timescale of 0 or a `start` past `i64::MAX` (video
     /// or audio); [`Error::LimitExceeded`] `Alloc`; [`Error::Cancelled`].
     pub fn new(
@@ -1330,6 +1509,19 @@ impl<'a, W: Write> MovieWriter<'a, W> {
                 data: Vec::new(),
                 at,
             });
+        }
+        if let Some(r) = spec.raw {
+            let mut ids: Vec<u32> = budget.vec(audio.len().saturating_add(1))?;
+            ids.push(track_id);
+            ids.extend(audio.iter().map(|a| a.t.id));
+            ids.sort_unstable();
+            for (id, b) in &r.trefs {
+                if !b.is_empty() && ids.binary_search(id).is_ok() && !tref_known(&budget, b, &ids)?
+                {
+                    return Err(Error::Malformed("tref id"));
+                }
+            }
+            free(&budget, &mut ids);
         }
         Ok(Self {
             body,
@@ -1678,7 +1870,10 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             .ok_or_else(too_big)?;
         for a in &self.audio {
             let t = a.t;
-            for b in [&t.tkhd, &t.mdhd, &t.hdlr, &t.entry, &t.sgpd] {
+            for b in [&t.tkhd, &t.mdhd, &t.hdlr, &t.entry, &t.sgpd]
+                .into_iter()
+                .chain(t.mhd.as_ref())
+            {
                 cap = cap.checked_add(b.len()).ok_or_else(too_big)?;
             }
             cap = cap.checked_add(HEAD_FIXED).ok_or_else(too_big)?;
@@ -1688,6 +1883,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             for b in [&r.top, &r.moov]
                 .into_iter()
                 .chain(r.traks.iter().map(|(_, b)| b))
+                .chain(r.trefs.iter().map(|(_, b)| b))
             {
                 cap = cap.checked_add(b.len()).ok_or_else(too_big)?;
             }
@@ -1713,6 +1909,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         if !h.edits.is_empty() {
             edts(&mut o, h.edits)?;
         }
+        o.bytes(raw.map(|r| r.tref(self.track_id)).unwrap_or_default());
         let mdia = o.open(b"mdia");
         mdhd.write(&mut o, media, None)?;
         o.bytes(h.hdlr);
@@ -1783,9 +1980,9 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         track_duration(edits, a.t.start, a.next_dts, a.ts, self.mvhd_ts)
     }
 
-    /// The `trak` of a copied audio track: `tkhd` and `mdhd` with new durations, the offset
-    /// edit, `hdlr`, `smhd`, `dinf`, then `stbl` with the entry, empty tables and the `sgpd`
-    /// boxes.
+    /// The `trak` of a copied track: `tkhd` and `mdhd` with new durations, the edit, `hdlr`,
+    /// the source media header (`smhd` for audio), `dinf`, then `stbl` with the entry, empty
+    /// tables and the `sgpd` boxes.
     fn audio_trak(&self, o: &mut Out, a: &Audio<'_>) -> Result<(), Error> {
         let t = a.t;
         let trak = o.open(b"trak");
@@ -1793,15 +1990,20 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         if let Some(e) = t.edit {
             edts(o, &[e])?;
         }
+        o.bytes(self.spec.raw.map(|r| r.tref(t.id)).unwrap_or_default());
         let mdia = o.open(b"mdia");
         let media = a.next_dts.saturating_sub(t.start);
         time_box(b"mdhd", "mdhd", &t.mdhd, 4, 4)?.write(o, media, None)?;
         o.bytes(&t.hdlr);
         let minf = o.open(b"minf");
-        // `smhd` (ISO/IEC 14496-12 12.2.2): balance 0, reserved.
-        let at = o.full(b"smhd", 0);
-        o.u32(0);
-        o.close(at)?;
+        if let Some(b) = &t.mhd {
+            o.bytes(b);
+        } else {
+            // `smhd` (ISO/IEC 14496-12 12.2.2): balance 0, reserved.
+            let at = o.full(b"smhd", 0);
+            o.u32(0);
+            o.close(at)?;
+        }
         dinf(o)?;
         let stbl = o.open(b"stbl");
         let stsd = o.full(b"stsd", 0);
@@ -2015,6 +2217,10 @@ mod tests {
         );
     }
 
+    fn audio_edit(source: &[Edit], ts: u32, mvhd_ts: u32) -> Result<(Option<Edit>, u64), Error> {
+        track_edit(source, ts, mvhd_ts, None)
+    }
+
     #[test]
     fn audio_edits() {
         let shape = Err(Error::Unsupported("edit list"));
@@ -2067,6 +2273,47 @@ mod tests {
         // A lead past u64.
         assert_eq!(
             audio_edit(&[edit(u64::MAX, -1), edit(5, 0)], 2, 1),
+            Err(TIMING)
+        );
+    }
+
+    fn meta_edit(
+        source: &[Edit],
+        ts: u32,
+        mvhd_ts: u32,
+        end: u64,
+    ) -> Result<(Option<Edit>, u64), Error> {
+        track_edit(source, ts, mvhd_ts, Some(end))
+    }
+
+    #[test]
+    fn meta_edit_lengths() {
+        let shape = Err(Error::Unsupported("edit list"));
+        // media_time 300, end 900: the media is 600 ticks; 600 * 600 > 599 * 600.
+        assert_eq!(
+            meta_edit(&[edit(600, 300)], 600, 600, 900),
+            Ok((Some(edit(600, 300)), 0))
+        );
+        // End 899: 599 * 600 <= 599 * 600.
+        assert_eq!(meta_edit(&[edit(600, 300)], 600, 600, 899), shape);
+        // The boundary at one timescale: seg = sum + 1 is refused, seg = sum is accepted.
+        assert_eq!(meta_edit(&[edit(101, 0)], 10, 10, 100), shape);
+        assert_eq!(
+            meta_edit(&[edit(100, 0)], 10, 10, 100),
+            Ok((Some(edit(100, 0)), 0))
+        );
+        // Segment duration 0 stays 0 whatever the end, and the lead is the empty edit.
+        assert_eq!(
+            meta_edit(&[edit(100, -1), edit(0, 0)], 600, 600, 50),
+            Ok((Some(edit(0, 0)), 100))
+        );
+        assert_eq!(
+            meta_edit(&[edit(0, 0)], 600, 600, 0),
+            Ok((Some(edit(0, 0)), 0))
+        );
+        // seg + empty edit past u64, with the lead (about E / 1000) in range.
+        assert_eq!(
+            meta_edit(&[edit(u64::MAX - 5, -1), edit(10, 0)], 1, 1000, u64::MAX),
             Err(TIMING)
         );
     }

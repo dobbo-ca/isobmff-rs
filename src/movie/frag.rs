@@ -337,6 +337,7 @@ fn parse_traf(
     let mut before = Boxes::new(ctx, h.payload().start..first.start, 2, false)?.uncounted();
     while let Some(c) = before.next_box()? {
         keep(ctx.budget, &mut t.other_boxes, &c)?;
+        push(ctx.budget, &mut t.other_parents, FourCc(*b"traf"))?;
     }
     let mut ran = false;
     while let Some(c) = boxes.next_box()? {
@@ -364,6 +365,7 @@ fn parse_traf(
             }
             _ => {
                 keep(ctx.budget, &mut t.other_boxes, &c)?;
+                push(ctx.budget, &mut t.other_parents, FourCc(*b"traf"))?;
                 note_frag(ctx, &c, 2, x.meta)?;
             }
         }

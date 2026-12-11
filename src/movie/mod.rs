@@ -122,6 +122,9 @@ pub struct Track {
     /// `sgpd`, ...) and every other child of its `traf` boxes (`senc`, `saiz`, ...), type and
     /// whole-box range, in file order.
     pub other_boxes: Vec<(FourCc, Extent)>,
+    /// The type of the parent box of each entry of `other_boxes` (`trak`, `edts`, `mdia`,
+    /// `minf`, `stbl` or `traf`), at the same index.
+    pub other_parents: Vec<FourCc>,
     /// The index in `other_boxes` where the children of the `traf` boxes start.
     pub fragment_other_from: usize,
     /// The raw boxes among the children of the `trak` (`udta`, `meta`, `uuid`, `tref`, `tapt`).
@@ -548,6 +551,21 @@ fn keep(budget: &Budget<'_>, v: &mut Vec<(FourCc, Extent)>, h: &BoxHeader) -> Re
     push(budget, v, (h.kind, whole(h)))
 }
 
+/// The unparsed boxes of a track and the type of each one's parent.
+#[derive(Default)]
+struct Other {
+    boxes: Vec<(FourCc, Extent)>,
+    parents: Vec<FourCc>,
+}
+
+impl Other {
+    /// Keeps `h`, a child of a box of type `parent`.
+    fn keep(&mut self, budget: &Budget<'_>, parent: &[u8; 4], h: &BoxHeader) -> Result<(), Error> {
+        keep(budget, &mut self.boxes, h)?;
+        push(budget, &mut self.parents, FourCc(*parent))
+    }
+}
+
 fn whole(h: &BoxHeader) -> Extent {
     Extent {
         offset: h.start,
@@ -749,13 +767,13 @@ fn parse_edts(
     ctx: &Ctx<'_>,
     h: &BoxHeader,
     edits: &mut Option<Vec<Edit>>,
-    other: &mut Vec<(FourCc, Extent)>,
+    other: &mut Other,
 ) -> Result<(), Error> {
     let mut boxes = Boxes::new(ctx, h.payload(), 3, false)?;
     while let Some(c) = boxes.next_box()? {
         match &c.kind.0 {
             b"elst" => once(edits, parse_elst(ctx, &c)?, "elst")?,
-            _ => keep(ctx.budget, other, &c)?,
+            _ => other.keep(ctx.budget, b"edts", &c)?,
         }
     }
     Ok(())
@@ -806,7 +824,7 @@ fn parse_stbl(
     ctx: &Ctx<'_>,
     h: &BoxHeader,
     tables: &mut Vec<(FourCc, Extent)>,
-    other: &mut Vec<(FourCc, Extent)>,
+    other: &mut Other,
 ) -> Result<(Stbl, BoxHeader), Error> {
     let mut s = StblParts::default();
     let mut boxes = Boxes::new(ctx, h.payload(), 5, false)?;
@@ -857,7 +875,7 @@ fn parse_stbl(
                 "stbl",
             )?,
             _ => {
-                keep(ctx.budget, other, &c)?;
+                other.keep(ctx.budget, b"stbl", &c)?;
                 continue;
             }
         }
@@ -881,7 +899,7 @@ fn parse_minf(
     ctx: &Ctx<'_>,
     h: &BoxHeader,
     tables: &mut Vec<(FourCc, Extent)>,
-    other: &mut Vec<(FourCc, Extent)>,
+    other: &mut Other,
 ) -> Result<(Stbl, BoxHeader), Error> {
     let mut stbl = None;
     let mut drefs = None;
@@ -890,10 +908,10 @@ fn parse_minf(
         match &c.kind.0 {
             b"stbl" => once(&mut stbl, parse_stbl(ctx, &c, tables, other)?, "stbl")?,
             b"dinf" => {
-                keep(ctx.budget, other, &c)?;
+                other.keep(ctx.budget, b"minf", &c)?;
                 once(&mut drefs, parse_dinf(ctx, &c)?, "dinf")?;
             }
-            _ => keep(ctx.budget, other, &c)?,
+            _ => other.keep(ctx.budget, b"minf", &c)?,
         }
     }
     let (mut st, stsd) = stbl.ok_or(Error::Malformed("stbl"))?;
@@ -981,7 +999,7 @@ fn parse_mdia(
     ctx: &Ctx<'_>,
     h: &BoxHeader,
     tables: &mut Vec<(FourCc, Extent)>,
-    other: &mut Vec<(FourCc, Extent)>,
+    other: &mut Other,
 ) -> Result<Mdia, Error> {
     let mut mdhd = None;
     let mut hdlr = None;
@@ -1000,7 +1018,7 @@ fn parse_mdia(
                 "hdlr",
             )?,
             b"minf" => once(&mut minf, parse_minf(ctx, &c, tables, other)?, "minf")?,
-            _ => keep(ctx.budget, other, &c)?,
+            _ => other.keep(ctx.budget, b"mdia", &c)?,
         }
     }
     let ((timescale, duration), mdhd) = mdhd.ok_or(Error::Malformed("mdhd"))?;
@@ -1023,7 +1041,7 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
     let mut mdia = None;
     let mut edits = None;
     let mut tables = Vec::new();
-    let mut other = Vec::new();
+    let mut other = Other::default();
     let mut raw = RawBoxes::default();
     let mut boxes = Boxes::new(ctx, h.payload(), 2, false)?;
     while let Some(c) = boxes.next_box()? {
@@ -1036,7 +1054,7 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
             )?,
             b"edts" => parse_edts(ctx, &c, &mut edits, &mut other)?,
             _ => {
-                keep(ctx.budget, &mut other, &c)?;
+                other.keep(ctx.budget, b"trak", &c)?;
                 raw.note(ctx, &c, 2, true)?;
             }
         }
@@ -1061,7 +1079,8 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
         edits: edits.unwrap_or_default(),
         sample_count: md.st.sizes.table.count,
         tables,
-        other_boxes: other,
+        other_boxes: other.boxes,
+        other_parents: other.parents,
         fragment_other_from: 0,
         raw,
         st: md.st,

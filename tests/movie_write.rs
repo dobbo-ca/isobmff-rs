@@ -1470,6 +1470,619 @@ fn copied_track_malformed_sbgp() {
 }
 
 #[test]
+fn copied_track_timescale_0() {
+    for edts in [None, Some(edts_v0(&[(100, -1), (120, 0)]))] {
+        let mut f = audio_source(2, b"soun", stsd_of(&[mp4a()]), &[], edts);
+        let at = find(&f, b"mdhd") + 20;
+        f[at..at + 4].fill(0);
+        assert_eq!(copy_track(&f, 0), Err(Error::Unsupported("timing")));
+    }
+}
+
+// ---- meta/mebx and tmcd track copy ----
+
+/// A `mebx` sample entry: one `keys` child with one `keyd` key.
+fn mebx_entry() -> Vec<u8> {
+    let key = bx(&[0, 0, 0, 1], &bx(b"keyd", b"mdtacom.example.key"));
+    bx(b"mebx", &cat(&[&[0; 6], &[0, 1], &bx(b"keys", &key)]))
+}
+
+/// A `tmcd` sample entry: reserved word, flags, timescale 30000, frame duration 1001, 30 frames.
+fn tmcd_entry() -> Vec<u8> {
+    bx(
+        b"tmcd",
+        &cat(&[&[0; 6], &[0, 1], &words(&[0, 0, 30000, 1001]), &[30, 0]]),
+    )
+}
+
+/// A QuickTime `gmhd` with `gmin` and, for time code, `tmcd` with `tcmi`.
+fn gmhd_box(time_code: bool) -> Vec<u8> {
+    let gmin = fbx(
+        b"gmin",
+        0,
+        0,
+        &cat(&[&[0, 0x40], &[0x80, 0, 0x80, 0, 0x80, 0], &[0; 4]]),
+    );
+    let tc = if time_code {
+        bx(b"tmcd", &fbx(b"tcmi", 0, 0, &[0; 21]))
+    } else {
+        Vec::new()
+    };
+    bx(b"gmhd", &cat(&[&gmin, &tc]))
+}
+
+/// As [`audio_source`] for track `id`, with `extra` boxes in `stbl` and `minf_extra` in `minf`.
+fn other_source(
+    id: u32,
+    handler: &[u8; 4],
+    stsd: Vec<u8>,
+    extra: &[Vec<u8>],
+    minf_extra: &[Vec<u8>],
+    edts: Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut t = Trak::video(id, &[]);
+    t.handler = *handler;
+    t.timescale = 48000;
+    t.stbl = vec![
+        stsd,
+        stts(&[(5, 1024), (1, 500)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+    ];
+    t.stbl.extend_from_slice(extra);
+    t.minf_extra = minf_extra.to_vec();
+    t.trak_extra.extend(edts);
+    mp4(&moov(&[t.build()], &[]), 64)
+}
+
+/// `source` (one track of id 2) copied as in [`aac_copy`]: its `trak` is `tkhd`, `mdia`, its
+/// `minf` is `mhd` (of type `kind`), `dinf`, `stbl`; `hdlr`, `mhd` and entry are the source's
+/// bytes; the samples read back equal the source's.
+fn check_copy(source: &[u8], kind: &[u8; 4], mhd: &[u8]) {
+    let sm = parse(source);
+    let st = &sm.tracks[0];
+    let ss = samples(&sm, source);
+    let (f, _) = aac_copy(source);
+    let m = parse(&f);
+    assert_eq!(m.tracks.len(), 2);
+    let a = &m.tracks[1];
+    assert_eq!((a.id, a.handler.0, a.timescale), (2, st.handler.0, 48000));
+    assert_eq!(
+        bytes(&f, a.entries[0].range),
+        bytes(source, st.entries[0].range)
+    );
+    let moov = top_box(&f, b"moov")[0];
+    let traks: Vec<_> = kids_of(&f, moov)
+        .into_iter()
+        .filter(|b| b.0 == *b"trak")
+        .collect();
+    let trak = kids_of(&f, traks[1]);
+    assert_eq!(kinds_of(&trak), [*b"tkhd", *b"mdia"]);
+    let mdia = kids_of(&f, trak[1]);
+    assert_eq!(kinds_of(&mdia), [*b"mdhd", *b"hdlr", *b"minf"]);
+    assert_eq!(&f[mdia[1].1..mdia[1].2], bytes(source, st.hdlr));
+    let minf = kids_of(&f, mdia[2]);
+    assert_eq!(kinds_of(&minf), [*kind, *b"dinf", *b"stbl"]);
+    assert_eq!(&f[minf[0].1..minf[0].2], mhd);
+    let c = AtomicBool::new(false);
+    let got: Vec<Sample> = a
+        .samples(Cursor::new(&f[..]), &Limits::default(), &c)
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(got.len(), 6);
+    for (g, s) in got.iter().zip(&ss) {
+        assert_eq!((g.dts, g.duration), (s.dts, s.duration));
+        assert_eq!(bytes(&f, g.range), bytes(source, s.range));
+    }
+}
+
+#[test]
+fn mebx_round_trip() {
+    let gmhd = gmhd_box(false);
+    let source = other_source(
+        2,
+        b"meta",
+        stsd_of(&[mebx_entry()]),
+        &[],
+        std::slice::from_ref(&gmhd),
+        None,
+    );
+    check_copy(&source, b"gmhd", &gmhd);
+}
+
+#[test]
+fn tmcd_round_trip() {
+    let gmhd = gmhd_box(true);
+    let source = other_source(
+        2,
+        b"tmcd",
+        stsd_of(&[tmcd_entry()]),
+        &[],
+        std::slice::from_ref(&gmhd),
+        None,
+    );
+    check_copy(&source, b"gmhd", &gmhd);
+}
+
+#[test]
+fn meta_with_nmhd_copied() {
+    let nmhd = fbx(b"nmhd", 0, 0, &[]);
+    let source = other_source(
+        2,
+        b"meta",
+        stsd_of(&[mebx_entry()]),
+        &[],
+        std::slice::from_ref(&nmhd),
+        None,
+    );
+    check_copy(&source, b"nmhd", &nmhd);
+}
+
+#[test]
+fn copied_track_kinds_refused() {
+    let unsupported = |f: &[u8], what| assert_eq!(copy_track(f, 0), Err(Error::Unsupported(what)));
+    let gm = [gmhd_box(false)];
+    let meta = |stsd: Vec<u8>, extra: &[Vec<u8>], minf: &[Vec<u8>]| {
+        other_source(2, b"meta", stsd, extra, minf, None)
+    };
+    let mebx = || stsd_of(&[mebx_entry()]);
+    assert!(copy_track(&meta(mebx(), &[], &gm), 0).is_ok());
+    let m = parse(&meta(mebx(), &[], &gm));
+    let t = &m.tracks[0];
+    let kinds: Vec<_> = t.other_boxes.iter().map(|(k, _)| k.0).collect();
+    let parents: Vec<_> = t.other_parents.iter().map(|p| p.0).collect();
+    assert_eq!(kinds, [*b"gmhd"]);
+    assert_eq!(parents, [*b"minf"]);
+    unsupported(
+        &meta(stsd_of(&[bx(b"mett", &[0; 8])]), &[], &gm),
+        "track entry",
+    );
+    unsupported(
+        &other_source(2, b"tmcd", stsd_of(&[bx(b"tc64", &[0; 8])]), &[], &gm, None),
+        "track entry",
+    );
+    unsupported(
+        &meta(stsd_of(&[mebx_entry(), mebx_entry()]), &[], &gm),
+        "track entries",
+    );
+    unsupported(&meta(stsd_of(&[]), &[], &gm), "track entries");
+    unsupported(
+        &other_source(2, b"vide", stsd_hvc1(), &[], &gm, None),
+        "handler",
+    );
+    unsupported(
+        &audio_source(2, b"soun", stsd_of(&[mp4a(), mp4a()]), &[], None),
+        "sample entries",
+    );
+    // Two media headers, none, and a box that is not on the list.
+    let nmhd = fbx(b"nmhd", 0, 0, &[]);
+    unsupported(&meta(mebx(), &[], &[gm[0].clone(), nmhd]), "track box");
+    unsupported(&meta(mebx(), &[], &[]), "track box");
+    let clip = bx(b"clip", &[]);
+    unsupported(&meta(mebx(), &[], &[gm[0].clone(), clip]), "track box");
+    unsupported(&meta(mebx(), &[bx(b"sdtp", &[0; 4])], &gm), "sdtp");
+    // A box on the list in the wrong parent: the media header directly under `trak`, `dinf`
+    // under `trak`, `udta` under `mdia`.
+    let in_trak =
+        |b: Vec<u8>, minf: &[Vec<u8>]| other_source(2, b"meta", mebx(), &[], minf, Some(b));
+    unsupported(&in_trak(gm[0].clone(), &[]), "track box");
+    unsupported(&in_trak(bx(b"dinf", &[]), &gm), "track box");
+    unsupported(&in_trak(bx(b"clip", &[]), &gm), "track box");
+    // A media header in `stbl`, beside a correct one in `minf`.
+    unsupported(&meta(mebx(), &[fbx(b"nmhd", 0, 0, &[])], &gm), "track box");
+    let mut t = Trak::video(2, &[]);
+    t.handler = *b"meta";
+    t.timescale = 48000;
+    t.stbl = vec![
+        mebx(),
+        stts(&[(5, 1024), (1, 500)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+    ];
+    t.minf_extra = gm.to_vec();
+    t.mdia_extra = vec![udta_box(&[bx(b"name", b"m")])];
+    unsupported(&mp4(&moov(&[t.build()], &[]), 64), "track box");
+}
+
+#[test]
+fn quicktime_layout_copied() {
+    let mut t = Trak::video(2, &[]);
+    t.handler = *b"meta";
+    t.timescale = 48000;
+    t.stbl = vec![
+        stsd_of(&[mebx_entry()]),
+        stts(&[(5, 1024), (1, 500)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+        roll_sgpd(),
+        sbgp_box(&[(4, 1), (2, 0)]),
+    ];
+    t.minf_extra = vec![gmhd_box(false), hdlr(b"alis"), bx(b"dinf", &[])];
+    t.trak_extra = vec![udta_box(&[bx(b"name", b"m")]), meta_box(1), uuid_box(2)];
+    let source = mp4(&moov(&[t.build()], &[]), 64);
+    copy_track(&source, 0).unwrap();
+}
+
+#[test]
+fn unknown_traf_box_refused() {
+    let mut t = Trak::video(1, &[stts(&[]), stsc(&[]), stsz(&[]), stco(&[])]);
+    t.handler = *b"meta";
+    t.stbl[0] = stsd_of(&[mebx_entry()]);
+    t.minf_extra = vec![gmhd_box(false)];
+    let m = moov(&[t.build()], &[bx(b"mvex", &trex(1, 1, 10, 4, 0))]);
+    let moof = moof(&[traf(&[tfhd(1, 0x2_0000, &[]), bx(b"free", &[0; 4])])]);
+    let source = cat(&[
+        &bx(b"ftyp", b"isom\0\0\0\0isom"),
+        &m,
+        &moof,
+        &bx(b"mdat", &[0; 8]),
+    ]);
+    let parents: Vec<_> = parse(&source).tracks[0]
+        .other_parents
+        .iter()
+        .map(|p| p.0)
+        .collect();
+    assert!(parents.contains(b"traf"));
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("track box")));
+}
+
+#[test]
+fn copied_tracks_keep_order() {
+    let tc = other_source(
+        3,
+        b"tmcd",
+        stsd_of(&[tmcd_entry()]),
+        &[],
+        &[gmhd_box(true)],
+        None,
+    );
+    let me = other_source(
+        2,
+        b"meta",
+        stsd_of(&[mebx_entry()]),
+        &[],
+        &[gmhd_box(false)],
+        None,
+    );
+    let copies = [copy_track(&tc, 0).unwrap(), copy_track(&me, 0).unwrap()];
+    let s = src(1000, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &copies;
+    let c = AtomicBool::new(false);
+    let mut w = MovieWriter::new(Vec::new(), &sp, &Limits::default(), &c).unwrap();
+    for (from, to) in [(0, 3), (3, 6)] {
+        w.push(1, ws(20, KEY), &[1]).unwrap();
+        for (id, source) in [(3, &tc), (2, &me)] {
+            let ss = samples(&parse(source), source);
+            for smp in &ss[from..to] {
+                let data = bytes(source, smp.range);
+                w.push(id, WriteSample::copy(smp), data).unwrap();
+            }
+        }
+        if from == 0 {
+            w.cut().unwrap();
+        }
+    }
+    let (head, body) = w.finish().unwrap();
+    let f = cat(&[&head, &body]);
+    let m = parse(&f);
+    let ids: Vec<u32> = m.tracks.iter().map(|t| t.id).collect();
+    assert_eq!(ids, [1, 3, 2]);
+    let trex: Vec<u32> = f
+        .windows(4)
+        .enumerate()
+        .filter(|(_, w)| *w == b"trex")
+        .map(|(i, _)| u32_at(&f, i + 8))
+        .collect();
+    assert_eq!(trex, [1, 3, 2]);
+    let moofs: Vec<_> = top_box(&f, b"moof");
+    assert_eq!(moofs.len(), 2);
+    for moof in moofs {
+        let ids: Vec<u32> = kids_of(&f, moof)
+            .into_iter()
+            .filter(|b| b.0 == *b"traf")
+            .map(|t| u32_at(&f, kids_of(&f, t)[0].1 + 12))
+            .collect();
+        assert_eq!(ids, [1, 3, 2]);
+    }
+}
+
+/// One `tmcd` (or `mebx`) track of id 2 and timescale `ts` under an `mvhd` timescale `mvhd_ts`:
+/// one 1-byte sample per tick count in the `stts` `runs`, and an `edts` of `edits` when not empty.
+fn timed_source(
+    tmcd: bool,
+    mvhd_ts: u32,
+    ts: u32,
+    runs: &[(u32, u32)],
+    edits: &[(u32, i32)],
+) -> Vec<u8> {
+    let n: u32 = runs.iter().map(|r| r.0).sum();
+    let (handler, entry, gmhd) = if tmcd {
+        (b"tmcd", tmcd_entry(), gmhd_box(true))
+    } else {
+        (b"meta", mebx_entry(), gmhd_box(false))
+    };
+    let chunks: &[u32] = if n > 0 { &[MDAT0] } else { &[] };
+    let mut t = Trak::video(2, &[]);
+    t.handler = *handler;
+    t.timescale = ts;
+    t.stbl = vec![
+        stsd_of(&[entry]),
+        stts(runs),
+        stsc(&[(1, n, 1)]),
+        stsz(&vec![1; n as usize]),
+        stco(chunks),
+    ];
+    t.minf_extra.push(gmhd);
+    if !edits.is_empty() {
+        t.trak_extra.push(edts_v0(edits));
+    }
+    let moov = bx(b"moov", &cat(&[&mvhd(mvhd_ts, 5000), &t.build()]));
+    mp4(&moov, 64)
+}
+
+/// `source` (a track of id 2, `mvhd` timescale 600) copied next to one video sample of 20
+/// ticks, all its samples in the one fragment: the file and its movie.
+fn timed_copy(source: &[u8]) -> (Vec<u8>, Movie) {
+    let ss = samples(&parse(source), source);
+    let copy = [copy_track(source, 0).unwrap()];
+    let s = src(600, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &copy;
+    let c = AtomicBool::new(false);
+    let mut w = MovieWriter::new(Vec::new(), &sp, &Limits::default(), &c).unwrap();
+    w.push(1, ws(20, KEY), &[1]).unwrap();
+    push_audio(&mut w, source, &ss);
+    let (head, body) = w.finish().unwrap();
+    let f = cat(&[&head, &body]);
+    let m = parse(&f);
+    (f, m)
+}
+
+/// The `tkhd` duration (version 0) of the `trak` at `index` in `moov`.
+fn tkhd_duration(f: &[u8], index: usize) -> u32 {
+    let moov = top_box(f, b"moov")[0];
+    let traks: Vec<_> = kids_of(f, moov)
+        .into_iter()
+        .filter(|b| b.0 == *b"trak")
+        .collect();
+    u32_at(f, kids_of(f, traks[index])[0].1 + 28)
+}
+
+#[test]
+fn tmcd_edit_shorter_than_media() {
+    let source = timed_source(true, 600, 600, &[(1, 6000)], &[(3000, 0)]);
+    let (f, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(3000, 0)]);
+    assert_eq!(tkhd_duration(&f, 1), 3000);
+    assert_eq!(m.duration, 3000);
+}
+
+#[test]
+fn mebx_edit_equal_to_media() {
+    let source = timed_source(false, 600, 600, &[(2, 600)], &[(1200, 0)]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(1200, 0)]);
+}
+
+#[test]
+fn tmcd_one_tick_under_long_edit() {
+    let source = timed_source(true, 600, 30000, &[(1, 1)], &[(6000, 0)]);
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
+}
+
+#[test]
+fn mebx_2s_under_10s() {
+    let source = timed_source(false, 600, 600, &[(2, 600)], &[(6000, 0)]);
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
+}
+
+#[test]
+fn edit_rounded_up_accepted() {
+    // 1001 ticks at 1000 are 600.6 ticks at 600: an edit of 601 is the media rounded up.
+    let source = timed_source(true, 600, 1000, &[(1, 1001)], &[(601, 0)]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(601, 0)]);
+}
+
+#[test]
+fn empty_edit_added() {
+    let source = timed_source(true, 600, 600, &[(2, 600)], &[(100, -1), (1200, 0)]);
+    let (f, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(1300, 0)]);
+    assert_eq!(tkhd_duration(&f, 1), 1300);
+    assert_eq!(m.duration, 1300);
+    // The lead of 100 ticks is in the decode times.
+    let c = AtomicBool::new(false);
+    let first = m.tracks[1]
+        .samples(Cursor::new(&f[..]), &Limits::default(), &c)
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.dts, 100);
+}
+
+#[test]
+fn seg_0_stays_0() {
+    let source = timed_source(true, 600, 600, &[(2, 600)], &[(0, 0)]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].edits, [edit(0, 0)]);
+}
+
+#[test]
+fn audio_edit_unchanged() {
+    let (f, _) = aac_copy(&aac());
+    assert_eq!(parse(&f).tracks[1].edits, [edit(0, 0)]);
+}
+
+#[test]
+fn empty_track_copied() {
+    let source = timed_source(true, 600, 600, &[], &[]);
+    let (_, m) = timed_copy(&source);
+    assert_eq!(m.tracks[1].sample_count, 0);
+    assert!(m.tracks[1].edits.is_empty());
+}
+
+#[test]
+fn empty_track_under_edit() {
+    let source = timed_source(true, 600, 600, &[], &[(600, 0)]);
+    assert_eq!(copy_track(&source, 0), Err(Error::Unsupported("edit list")));
+}
+
+// ---- tref ----
+
+/// A `tref` box of `children` as given (whole boxes or not).
+fn tref_raw(children: &[u8]) -> Vec<u8> {
+    bx(b"tref", children)
+}
+
+/// A `tref` with one child per (reference type, track ids).
+fn tref_box(children: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    let kids: Vec<Vec<u8>> = children.iter().map(|(k, ids)| bx(k, ids)).collect();
+    tref_raw(&kids.concat())
+}
+
+/// Tracks 1 (video, one sample), 2 (`meta`, with an `edts` of one edit of 0) and 3 (`tmcd`),
+/// with `trefs[i]` (none when empty) as the last boxes of track `i + 1`.
+fn tref_source(trefs: [&[u8]; 3]) -> Vec<u8> {
+    let video = [
+        stts(&[(1, 100)]),
+        stsc(&[(1, 1, 1)]),
+        stsz(&[4]),
+        stco(&[MDAT0]),
+    ];
+    let timed = |id: u32, handler: &[u8; 4], entry: Vec<u8>| {
+        let mut t = Trak::video(id, &[]);
+        t.handler = *handler;
+        t.timescale = 600;
+        t.stbl = vec![
+            stsd_of(&[entry]),
+            stts(&[(2, 100)]),
+            stsc(&[(1, 2, 1)]),
+            stsz(&[1, 1]),
+            stco(&[MDAT0 + 8]),
+        ];
+        t.minf_extra.push(gmhd_box(false));
+        t
+    };
+    let mut v = Trak::video(1, &video);
+    let mut m = timed(2, b"meta", mebx_entry());
+    m.trak_extra.push(edts_v0(&[(0, 0)]));
+    let mut t = timed(3, b"tmcd", tmcd_entry());
+    for (trak, tref) in [&mut v, &mut m, &mut t].into_iter().zip(trefs) {
+        if !tref.is_empty() {
+            trak.trak_extra.push(tref.to_vec());
+        }
+    }
+    mp4(&moov(&[v.build(), m.build(), t.build()], &[]), 64)
+}
+
+/// `source` (as [`tref_source`]) with its raw head, its tracks `copy` (indexes) copied next to
+/// one video sample of id 1.
+fn tref_copy(source: &[u8], copy: &[usize]) -> Result<Vec<u8>, Error> {
+    let sm = parse(source);
+    let c = AtomicBool::new(false);
+    let d = Limits::default();
+    let raw = RawHead::read(&sm, Cursor::new(source), &d, &c)?;
+    let copies: Vec<CopiedTrack> = copy
+        .iter()
+        .map(|&i| copy_track(source, i).unwrap())
+        .collect();
+    let s = src(1000, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &copies;
+    sp.raw = Some(&raw);
+    let mut w = MovieWriter::new(Vec::new(), &sp, &d, &c)?;
+    w.push(1, ws(20, KEY), &[1]).unwrap();
+    let (head, body) = w.finish()?;
+    Ok(cat(&[&head, &body]))
+}
+
+/// The children of each `trak` of `moov`: type, start, end.
+fn trak_kids(f: &[u8]) -> Vec<Vec<([u8; 4], usize, usize)>> {
+    let moov = top_box(f, b"moov")[0];
+    kids_of(f, moov)
+        .into_iter()
+        .filter(|b| b.0 == *b"trak")
+        .map(|t| kids_of(f, t))
+        .collect()
+}
+
+#[test]
+fn tref_copied_before_mdia() {
+    let video = tref_box(&[(b"tmcd", words(&[3]))]);
+    let meta = tref_box(&[(b"cdsc", words(&[1]))]);
+    let source = tref_source([&video[..], &meta[..], &[]]);
+    let f = tref_copy(&source, &[1, 2]).unwrap();
+    let traks = trak_kids(&f);
+    assert_eq!(kinds_of(&traks[0]), [*b"tkhd", *b"tref", *b"mdia"]);
+    let edts = [*b"tkhd", *b"edts", *b"tref", *b"mdia"];
+    assert_eq!(kinds_of(&traks[1]), edts);
+    assert_eq!(kinds_of(&traks[2]), [*b"tkhd", *b"mdia"]);
+    assert_eq!(&f[traks[0][1].1..traks[0][1].2], &video[..]);
+    assert_eq!(&f[traks[1][2].1..traks[1][2].2], &meta[..]);
+}
+
+#[test]
+fn tref_zero_id_copied() {
+    let meta = tref_box(&[(b"cdsc", words(&[0]))]);
+    let source = tref_source([&[], &meta[..], &[]]);
+    let f = tref_copy(&source, &[1]).unwrap();
+    let traks = trak_kids(&f);
+    assert_eq!(&f[traks[1][2].1..traks[1][2].2], &meta[..]);
+}
+
+#[test]
+fn tref_errors() {
+    let err = |tref: Vec<u8>| tref_copy(&tref_source([&tref[..], &[], &[]]), &[]);
+    let one = tref_box(&[(b"cdsc", words(&[2]))]);
+    assert_eq!(err(cat(&[&one, &one])), Err(Error::Unsupported("tref")));
+    let nine = tref_box(&[(b"cdsc", words(&[9]))]);
+    assert_eq!(err(nine), Err(Error::Unsupported("tref id")));
+    let bad = Err(Error::Malformed("tref"));
+    // A child of size 0 and 1, of size 10 (the payload is not whole ids) and past the box end.
+    for size in [0, 1, 10, 100] {
+        let child = cat(&[&words(&[size]), b"cdsc", &words(&[2])]);
+        assert_eq!(err(tref_raw(&child)), bad);
+    }
+}
+
+#[test]
+fn tref_names_dropped_track() {
+    let video = tref_box(&[(b"tmcd", words(&[3]))]);
+    let source = tref_source([&video[..], &[], &[]]);
+    assert_eq!(tref_copy(&source, &[1]), Err(Error::Malformed("tref id")));
+    assert!(tref_copy(&source, &[1, 2]).is_ok());
+}
+
+#[test]
+fn tref_long_list() {
+    let long = |first: u32| {
+        let mut ids = vec![first];
+        ids.resize(5000, 1);
+        let tref = tref_box(&[(b"cdsc", words(&ids))]);
+        tref_source([&tref[..], &[], &[]])
+    };
+    // An unknown id first in a long list is refused, by the read (9) and by the writer (2 is a
+    // track of the source that is not written).
+    assert_eq!(tref_copy(&long(9), &[]), Err(Error::Unsupported("tref id")));
+    assert_eq!(tref_copy(&long(2), &[]), Err(Error::Malformed("tref id")));
+    assert!(tref_copy(&long(1), &[]).is_ok());
+    // A flag cancelled before the call stops the read (at its first check, not in the id loop).
+    let source = long(1);
+    let sm = parse(&source);
+    let d = Limits::default();
+    let c = AtomicBool::new(true);
+    assert_eq!(
+        RawHead::read(&sm, Cursor::new(&source[..]), &d, &c),
+        Err(Error::Cancelled)
+    );
+}
+
+#[test]
 fn audio_writer_errors() {
     let s = src(1000, 600);
     let audio = [copy_track(&aac(), 0).unwrap()];
@@ -1685,6 +2298,13 @@ fn kinds_of(v: &[([u8; 4], usize, usize)]) -> Vec<[u8; 4]> {
 /// The children of the box at `(start, end)` (a plain box: 8-byte header).
 fn kids_of(f: &[u8], b: ([u8; 4], usize, usize)) -> Vec<([u8; 4], usize, usize)> {
     kids(f, b.1 + 8, b.2)
+}
+
+/// The top-level boxes of type `kind`: type, start, end (not size, as [`top`] gives).
+fn top_box(f: &[u8], kind: &[u8; 4]) -> Vec<([u8; 4], usize, usize)> {
+    let mut v = kids(f, 0, f.len());
+    v.retain(|b| b.0 == *kind);
+    v
 }
 
 #[test]

@@ -13,9 +13,11 @@
 //! `udta`, `meta` and `uuid` boxes of `isobmff::RawHead::read` (none, and `raw not copied` on
 //! stderr, when a `meta` has an `iloc` that points at file offsets). The video edit list is passed through unchanged, an empty edit
 //! included; it does not go through `isobmff::copy_edits`. A fragment starts at every sync sample. The last sample's duration
-//! is what is left of the `mdhd` duration (0 when nothing is left). Every `soun` track is copied
-//! with `isobmff::CopiedTrack` and `WriteSample::copy` when all of them can be (none otherwise);
-//! a fragment gets the audio samples whose decode time is before the next fragment's video.
+//! is what is left of the `mdhd` duration (0 when nothing is left). Every `soun`, `meta` and
+//! `tmcd` track is copied, in source `trak` order, with `isobmff::CopiedTrack` and
+//! `WriteSample::copy` when all of them can be (none otherwise, and `audio not copied: <error>` on
+//! stderr); a fragment gets their samples whose decode time is before the next fragment's video.
+//! The `RawHead` also carries the `tref` of each track.
 //!
 //! Exit status: 0 written; 10 skipped, with `skip<TAB><reason>` on stdout, for a file that the
 //! writer does not represent (no `av01` track, composition offsets, a decode time below 0, an
@@ -76,7 +78,7 @@ fn child<'f>(file: &'f [u8], t: &Track, kind: &[u8; 4]) -> Option<&'f [u8]> {
     slice(file, whole)
 }
 
-/// The samples of a copied audio track, and the next one to push.
+/// The samples of a copied `soun`, `meta` or `tmcd` track, and the next one to push.
 struct Queue {
     id: u32,
     timescale: u32,
@@ -84,8 +86,8 @@ struct Queue {
     next: usize,
 }
 
-/// Pushes the audio samples whose decode time is before `until` (a time and its timescale), or
-/// all of them.
+/// Pushes the copied tracks' samples whose decode time is before `until` (a time and its
+/// timescale), or all of them.
 fn push_audio(
     w: &mut MovieWriter<'_, Vec<u8>>,
     file: &[u8],
@@ -215,13 +217,13 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
         .and_then(|d| d.checked_add(first.dts))
         .unwrap_or(i64::MAX);
 
-    // Every `soun` track is copied, or none when one of them cannot be.
-    let sound: Vec<&Track> = movie
+    // Every `soun`, `meta` and `tmcd` track is copied, or none when one of them cannot be.
+    let others: Vec<&Track> = movie
         .tracks
         .iter()
-        .filter(|a| &a.handler.0 == b"soun")
+        .filter(|a| [b"soun", b"meta", b"tmcd"].contains(&&a.handler.0))
         .collect();
-    let copied: Vec<CopiedTrack> = sound
+    let copied: Vec<CopiedTrack> = others
         .iter()
         .map(|a| CopiedTrack::read(&movie, a, Cursor::new(&file[..]), &limits, &cancel))
         .collect::<Result<_, _>>()
@@ -231,7 +233,7 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
         });
     let mut queues: Vec<Queue> = Vec::new();
     if !copied.is_empty() {
-        for a in &sound {
+        for a in &others {
             let mut v = Vec::new();
             for s in a.samples(Cursor::new(&file[..]), &limits, &cancel) {
                 let Ok(s) = s else {
