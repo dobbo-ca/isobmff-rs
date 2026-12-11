@@ -11,7 +11,7 @@
 #                            muxed with a corpus AAC track (stream copy) so that this runs; a
 #                            synthetic source (rawsrc, examples/rawbox.rs) with uuid, moov/udta,
 #                            moov/meta, trak/udta and trak/tapt must keep them in its rewrap byte for
-#                            byte, with the same ffprobe tags (gate 8f); a QuickTime .mov with a
+#                            byte, with the same ffprobe tags (gate 8f); an MP4 with a
 #                            time code track made from the first mix must keep its tmcd packets and
 #                            video timecode tag (8g) and the hdlr box of every track (8h); the report
 #                            is summary.md and fmp4.diff; the caller writes `status` (0 only when
@@ -111,13 +111,13 @@ rawcheck() {
 }
 
 # tcsrc: the time code source of gates 8g and 8h: the first mixed file (av01 + AAC) stream-copied
-# into a QuickTime .mov with a time code (ffmpeg writes a `tmcd` track and the video `tref`). It is
+# into an MP4 with a time code (ffmpeg writes a `tmcd` track and the video `tref`). It is
 # listed under the name tc__timecode.mp4 (the rewrap's name). Prints "name<TAB>path".
 tcsrc() {
   mkdir -p $W/tc
   IFS=$tab read -r n f < $W/mixed || return 0
-  ffmpeg -nostdin -v error -y -i "$f" -map 0 -c copy -timecode 01:00:00:00 -f mov $W/tc/tc.mov \
-    2>> $W/tc/log && printf 'tc__timecode.mp4\t%s\n' $W/tc/tc.mov
+  ffmpeg -nostdin -v error -y -i "$f" -map 0 -c copy -timecode 01:00:00:00 -f mp4 $W/tc/tc.mp4 \
+    2>> $W/tc/log && printf 'tc__timecode.mp4\t%s\n' $W/tc/tc.mp4
 }
 
 # tcid <file>: the track id of the first `tmcd` stream (compact output: fields are key=value, id is
@@ -240,9 +240,9 @@ full() {
 
   # (g) the tmcd packets and timecode tags, (h) the hdlr boxes, of the time code source.
   if [ -s $W/tcsrc ]; then
-    tccheck $W/tc/tc.mov $W/out/tc__timecode.mp4 > $W/d-tc 2>&1
+    tccheck $W/tc/tc.mp4 $W/out/tc__timecode.mp4 > $W/d-tc 2>&1
     if [ -f $W/out/tc__timecode.mp4 ]; then
-      hdlrcheck $W/tc/tc.mov $W/out/tc__timecode.mp4 > $W/d-hdlr 2>&1
+      hdlrcheck $W/tc/tc.mp4 $W/out/tc__timecode.mp4 > $W/d-hdlr 2>&1
     else
       echo "fmp4w did not rewrap the time code source" > $W/d-hdlr
     fi
