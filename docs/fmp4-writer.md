@@ -219,9 +219,9 @@ play the media at 0:
   kept as it is (`media_time` -1, rate 1, `segment_duration` `E`); an empty edit of `E` = 0 is
   not written. The other edit gets `media_time + S` and keeps the source `segment_duration` (0
   stays 0), so the copy presents from 0 to `E + segment_duration` as the source does. `E > 0`
-  with a source `media_time` above 0 (a trimmed head, or AAC priming) is
-  `Unsupported("timing: empty edit with media_time")`: the copy would carry that shape, which is
-  not shown in sync by every player;
+  with a source `media_time` above 0 (a trimmed head, or AAC priming) or with `S > 0` is
+  `Unsupported("timing: empty edit with media_time")`: the copy would carry a lead before a
+  `media_time` above 0, which is not shown in sync by every player;
 - no source edit list: no edit when `S = 0`; otherwise one edit with `media_time = S` and
   `segment_duration = ceil(p_end * mvhd_ts / ts)`, so the presentation runs from 0 to `p_end`
   (a `segment_duration` of `p_end - p0` would end it early when `p0 > 0`).
@@ -233,10 +233,14 @@ play the media at 0:
 
 Vector: `ts` = `mvhd_ts` = 600, no source edit list, kept presentation times 10 to 50, `p_end` 60,
 decode order 10, 50, 30, 20, 40: `delta` = 20, `S` = 10, one edit of `media_time` 10 and
-`segment_duration` 60 (100 at `mvhd_ts` 1000). With the source edit list `[empty(26), edit(100,
-media_time 0)]`, `mvhd_ts` 1000, `ts` 600: shift 10, edits `[(26, -1), (100, 10)]`, decode times
-0, 10, 20, 30, 40 and composition times in decode order 20, 60, 40, 30, 50. `[empty(7), edit(50,
-0)]` gives shift 0 and `[(7, -1), (50, 0)]`; with a `segment_duration` of 0, `[(7, -1), (0, 0)]`.
+`segment_duration` 60 (100 at `mvhd_ts` 1000). A copy with the source edit list `[empty(26),
+edit(100, media_time 0)]`, `mvhd_ts` 1000, `ts` 600 and `S` = 10 is `Unsupported("timing: empty
+edit with media_time")`. With `delta` 20, `p0` 20 and `p_end` 70 (`S` = 0) it is shift 0, edits
+`[(26, -1), (100, 0)]`, decode times 0, 10, 20, 30, 40 (kept times 20 to 60) and composition
+times in decode order 20, 60, 40, 30, 50. A source with `p0` -5 and `delta` 0 (`S` = 5) gives the
+same refusal for `[empty(26), edit(100, 0)]`, and `[(100, 5)]` for `[edit(100, 0)]`.
+`[empty(7), edit(50, 0)]` gives shift 0 and `[(7, -1), (50, 0)]`; with a `segment_duration` of
+0, `[(7, -1), (0, 0)]`.
 `[empty(0), edit(50, 5)]` gives `[(50, 15)]` at `S` = 10. Any other source shape, an edit whose
 `media_rate` is not 1, a `media_time` below -1 is `Unsupported("edit list")`; a timescale of 0,
 `p_end <= 0` without a source edit list or a result past `i64`/`u64` is `Unsupported("timing")`.
@@ -313,7 +317,7 @@ It accepts only what has been checked to play, and QuickTime `mp4a` entries (bel
 | an `sbgp` `group_description_index` above 0xFFFF (legal in `stbl`, read as fragment-local in a `traf`) | `Unsupported("group index")` |
 | an edit list other than none, `[edit]` or `[empty, edit]` at rate 1 with a last `media_time` of 0 or more; an edit longer than its media (rule above) | `Unsupported("edit list")` |
 | an `mdhd` timescale of 0; an `mvhd` timescale of 0 (with or without an edit list); a decode time below 0; a decode end past `u64`; a sum of edit lengths past `u64` (at `finish`) | `Unsupported("timing")` |
-| an empty edit of more than 0 ticks before an edit with `media_time` above 0 | `Unsupported("timing: empty edit with media_time")` |
+| an empty edit of more than 0 ticks before an edit with `media_time` above 0, or before a video copy with `S` above 0 | `Unsupported("timing: empty edit with media_time")` |
 | an `sbgp` that is not one whole box of version 0 or 1, whose runs do not fit, or that covers more samples than the track has | `Malformed("sbgp")` |
 
 Boxes that the copy would drop with no error are rejected instead until the copy carries them.
@@ -508,8 +512,9 @@ switches near `u32::MAX`; every error without a panic and the spent writer; `max
 `max_alloc` at its exact bound, cancel; a property test of random streams. The unit tests in
 `src/movie_write.rs` pin the fragment size at 2^31, the earliest presentation time, the `tkhd`
 duration, the `btrt` window boundary and the flag rules. The audio tests: `copy_edits` on the
-vector above (60 at `mvhd_ts` 600, 100 at 1000), with an empty edit added (`E` = 26: it is kept,
-shift 10, `[(26, -1), (100, 10)]`, decode and composition times; `E` = 7, `E` = 0, `seg` 0), with a source
+vector above (60 at `mvhd_ts` 600, 100 at 1000), with an empty edit added (`E` = 26: refused at
+`S` = 10, kept at `S` = 0 as `[(26, -1), (100, 0)]`, decode and composition times; `p0` -5
+refused with the lead, copied with `media_time` 5 without; `E` = 7, `E` = 0, `seg` 0), with a source
 `media_time` of 5 and `S = 0`, and every `Unsupported` shape; a synthetic AAC source (an empty
 edit and a rate-1 edit, an ffmpeg-style `roll` group of runs 2 x 1, 1 x 0, 3 x 1) copied across
 three fragments and read back (entry, `hdlr` and `sgpd` bytes, the empty edit and the offset edit,
@@ -530,7 +535,7 @@ short, rounded up, with an empty edit, `seg` 0, no samples), an `mdhd` timescale
 placed before `mdia`, a `tref` id of 0, every `tref` error and a `tref` that names a track the
 caller dropped. The `tapt` tests: unscaled byte for byte, scaled 1920x1080 to 1280x720 and to 960x540 (the vectors above),
 every `Unsupported` and `Malformed` shape, `tapt` in an audio track. The audio track tests: the edit length rule for audio (shorter, rounded up, one tick too long, `seg` 0), every box of the list in its own parent, `udta`, `smhd` and `sgpd` in a wrong one, two media headers, one of another kind, a box not in the list, padding at every level and the `smhd` balance. The unit tests also pin the edit rule and the half-up earliest presentation time. A video copy with a lead goes
-through the writer (`elst` bytes, `tkhd`, `sidx` EPT 26). `tests/alloc.rs` checks that 1000
+through the writer (`elst` bytes, `tkhd`, `sidx` EPT 16). `tests/alloc.rs` checks that 1000
 fragments cost no more heap than 10 beyond their `sidx` entries. The CI oracle rewraps the `av01`
 tracks of the corpus, with their `soun` tracks when all of them can be copied, and compares them
 with ffprobe and ffmpeg, audio packets included (docs/parity.md, "Fragmented MP4 writer"). The
