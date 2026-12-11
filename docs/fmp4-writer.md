@@ -124,7 +124,7 @@ moov
          tkhd (source payload; duration), edts/elst (the offset edit) when the source has an edit,
          mdia: mdhd (source payload; duration = sum of the sample durations), hdlr (copied),
                minf: smhd (version 0, the source balance), dinf as above,
-                     stbl: stsd (1 entry: the source mp4a entry, copied), stts, stsc, stsz, stco
+                     stbl: stsd (1 entry: CopiedTrack::entry), stts, stsc, stsz, stco
                            (all empty), then the source sgpd boxes of stbl (copied, in order)
          (raw) the trak-level boxes of the source track with this track id
   mvex   mehd (fragment_duration = the mvhd duration, version by value),
@@ -337,8 +337,9 @@ The checks, in this order; the first that fails is the error:
 | compression ID (28) -2 | `mp4a compression id` |
 | packet size (30) 0 | `mp4a packet size` |
 | version 2: channel count (24) 3, sample rate (32) 0x00010000, `sizeOfStructOnly` (36) 72, `always7F000000` (52) 0x7F000000, `constBitsPerChannel` (56) and `constBytesPerAudioPacket` (64) 0 | `mp4a v2 fields` |
-| the children are whole boxes that fill the entry, none of type 0; at most one `wave`, which holds only `esds`, at most one `frma` (payload `mp4a`) and one `mp4a` (payload 0) and, last, an empty box of type 0; no `wave` without an `esds` next to a direct one | `mp4a children` |
+| the children are whole boxes that fill the entry, none of type 0; at most one `wave`, which holds only `esds`, at most one `frma` (payload `mp4a`) and one `mp4a` (payload 0) and, last, an empty box of type 0 | `mp4a children` |
 | exactly one `esds`, direct or in `wave` | `mp4a esds count` |
+| no `wave` without an `esds` next to a direct `esds` | `mp4a children` |
 | version 2: `formatSpecificFlags` (60) 0 or the first `audioObjectType` of the `esds` | `mp4a flags` |
 | version 1: channel count (24) above 0; version 2: `numAudioChannels` (48) 1 to 65535 | `mp4a channel count` |
 | version 1: sample rate (32) a whole number above 0; version 2: `audioSampleRate` (f64 at 40) a whole number from 1 to 65535 | `mp4a rate` |
@@ -351,8 +352,9 @@ terminator of `wave`.
 
 ### Copied and rebuilt
 
-The writer copies the entry, `hdlr`, `sgpd` and, for `meta` and `tmcd`, the media header byte for
-byte, rebuilds `smhd` (audio, with its balance) and `dinf`, writes `tkhd`, `mdhd` with new durations and the edit.
+The writer copies the entry (a QuickTime `mp4a` written as above), `hdlr`, `sgpd` and, for `meta` and
+`tmcd`, the media header byte for byte, rebuilds `smhd` (audio, with its balance) and `dinf`, writes
+`tkhd`, `mdhd` with new durations and the edit.
 A `meta` or `tmcd` track has no `smhd`; the `hdlr` and `dinf` of its `minf` are not copied
 (`dinf` is rebuilt). A copied sample takes any flags
 (`WriteSample::copy` gives the source's fragment flags; for a sample of `moov`, 0 when it is sync

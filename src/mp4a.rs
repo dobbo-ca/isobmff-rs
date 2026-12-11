@@ -256,11 +256,15 @@ fn split(b: &[u8]) -> Option<([u8; 4], &[u8], &[u8])> {
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    b.get(at..)?.first_chunk::<2>().map(|x| u16::from_be_bytes(*x))
+    b.get(at..)?
+        .first_chunk::<2>()
+        .map(|x| u16::from_be_bytes(*x))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..)?.first_chunk::<4>().map(|x| u32::from_be_bytes(*x))
+    b.get(at..)?
+        .first_chunk::<4>()
+        .map(|x| u32::from_be_bytes(*x))
 }
 
 #[cfg(test)]

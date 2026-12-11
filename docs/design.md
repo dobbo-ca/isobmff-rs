@@ -55,6 +55,7 @@ src/
   movie/        MP4/MOV tracks: moov, sample tables kept as ranges, the sample walk (see "MP4/MOV tracks")
   write.rs      write_avif: still-image AVIF writer (docs/writer.md)
   movie_write.rs  MovieWriter: fragmented MP4 writer of an av01 track and copied mp4a tracks (docs/fmp4-writer.md)
+  mp4a.rs       a QuickTime `mp4a` entry of version 1 or 2 written as version 0 (docs/fmp4-writer.md)
 ```
 
 ## Input model

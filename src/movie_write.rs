@@ -219,7 +219,8 @@ struct Group {
 /// `meta` or `tmcd` track its media header (`gmhd`, `nmhd` or `sthd`, whole), the `sgpd` boxes
 /// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edit and the decode time of its
 /// first sample. The writer writes the headers with new durations, the entry, `hdlr`, media
-/// header and `sgpd` byte for byte, the edit, and one `sbgp` per grouping type in each `traf`,
+/// header and `sgpd` byte for byte (a QuickTime `mp4a` entry of version 1 or 2 as version 0), the
+/// edit, and one `sbgp` per grouping type in each `traf`,
 /// cut from the source runs by sample number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopiedTrack {
@@ -284,7 +285,8 @@ impl CopiedTrack {
     /// `u64`, a `segment_duration` that does not fit, a decode end past `u64` or a decode time
     /// below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
-    /// `"mp4a"` for an entry that is not one whole box, `"sbgp"` for an `sbgp` that is not one
+    /// `"mp4a"` for an entry that is not one whole box, `"smhd"` for an `smhd` too short for its
+    /// balance, `"sbgp"` for an `sbgp` that is not one
     /// whole box of version 0 or 1 whose runs fit or that covers more samples than the track
     /// has. Those of [`Track::samples`] for the samples read; [`Error::Truncated`],
     /// [`Error::Io`] from the reader; [`Error::LimitExceeded`] `Alloc`; [`Error::OutOfMemory`];
