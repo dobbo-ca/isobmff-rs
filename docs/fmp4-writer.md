@@ -349,6 +349,8 @@ The checks, in this order; the first that fails is the error:
 | version 1: channel count (24) above 0; version 2: `numAudioChannels` (48) 1 to 65535 | `mp4a channel count` |
 | version 1: sample rate (32) a whole number above 0; version 2: `audioSampleRate` (f64 at 40) a whole number from 1 to 65535 | `mp4a rate` |
 
+Every `mp4a` entry (version 0 too) with a direct `chan` is checked last: its channel order must equal the default order of the `esds` `channelConfiguration` (`Unsupported("chan")` if not, if there are two `chan`, if the configuration is 0 or 8 and above, or if the `esds` does not read to it); a `chan` that is not version 0 and 24 + 20n bytes is `Malformed("chan")`; the entry keeps the `chan`. A `chan` in `wave` is `mp4a children`.
+
 Written: `data_reference_index`, channel count and rate of the source, sample size 16, every other
 fixed field 0, then the source children in order, byte for byte, with `wave` replaced by its
 `esds`. Lost: the version, the compression ID, the packet and frame sizes of version 1 and
