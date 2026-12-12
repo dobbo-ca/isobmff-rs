@@ -16,6 +16,7 @@ const COUNT: Error = Error::Unsupported("mp4a esds count");
 const FLAGS: Error = Error::Unsupported("mp4a flags");
 const CHANNELS: Error = Error::Unsupported("mp4a channel count");
 const RATE: Error = Error::Unsupported("mp4a rate");
+const CHAN: Error = Error::Unsupported("chan");
 
 /// The entry the copy carries for the source entry `b`, one whole `mp4a` box: `b` itself for
 /// version 0 without a `wave` child, else the rewrite of version 1 or 2, charged to `budget`.
@@ -25,6 +26,7 @@ pub(crate) fn written(budget: &Budget<'_>, b: Vec<u8>) -> Result<Vec<u8>, Error>
         Some(0) if b.len() < V0 => return Err(SIZE),
         Some(0) => {
             no_wave(&b)?;
+            chan(b.get(V0..).unwrap_or_default(), None)?;
             return Ok(b);
         }
         Some(1) => 52,
@@ -42,6 +44,7 @@ pub(crate) fn written(budget: &Budget<'_>, b: Vec<u8>) -> Result<Vec<u8>, Error>
         }
     }
     let (channels, rate) = if v2 { format_v2(&b)? } else { format_v1(&b)? };
+    chan(children, Some(esds))?;
 
     // The entry gets shorter: 16 or 36 fixed bytes and the `wave` around the `esds` go.
     let mut out = budget.vec::<u8>(b.len())?;
@@ -203,9 +206,9 @@ fn whole_u16(x: f64) -> Option<u16> {
     (f64::from(lo) == x).then_some(lo)
 }
 
-/// The first `audioObjectType` (ISO/IEC 14496-3 1.6.2.1) in the `esds` box `b`, when its
-/// `DecoderConfigDescriptor` is of MPEG-4 audio (ISO/IEC 14496-1 7.2.6.5, 7.2.6.6).
-fn object_type(b: &[u8]) -> Option<u32> {
+/// The `AudioSpecificConfig` in the `esds` box `b`, when its `DecoderConfigDescriptor` is of
+/// MPEG-4 audio (ISO/IEC 14496-1 7.2.6.5, 7.2.6.6).
+fn asc(b: &[u8]) -> Option<&[u8]> {
     let es = descriptor(b.get(12..)?, 3)?;
     let flags = *es.get(2)?;
     let mut rest = es.get(3..)?;
@@ -223,13 +226,137 @@ fn object_type(b: &[u8]) -> Option<u32> {
     if config.first() != Some(&0x40) {
         return None;
     }
-    let asc = descriptor(config.get(13..)?, 5)?;
-    let bits = u16::from_be_bytes([*asc.first()?, asc.get(1).copied().unwrap_or(0)]);
+    descriptor(config.get(13..)?, 5)
+}
+
+/// The first `audioObjectType` (ISO/IEC 14496-3 1.6.2.1) in the `esds` box `b`.
+fn object_type(b: &[u8]) -> Option<u32> {
+    let asc = asc(b)?;
+    let bits =u16::from_be_bytes([*asc.first()?, asc.get(1).copied().unwrap_or(0)]);
     match bits >> 11 {
         31 if asc.len() > 1 => Some(u32::from((bits >> 5) & 0x3F).saturating_add(32)),
         31 => None,
         t => Some(u32::from(t)),
     }
+}
+
+/// A `chan` that is a direct child of the entry `children` must give the order of the `esds`
+/// `channelConfiguration` (docs/plans/2026-12-11-chan-order.md). `esds` is the one of a version 1
+/// or 2 entry; for version 0 it is the one direct `esds`.
+fn chan(children: &[u8], esds: Option<&[u8]>) -> Result<(), Error> {
+    let (mut chan, mut direct, mut count) = (None, None, 0usize);
+    let mut rest = children;
+    while let Some((kind, whole, next)) = split(rest) {
+        match &kind {
+            b"chan" => {
+                if chan.replace(whole).is_some() {
+                    return Err(CHAN);
+                }
+            }
+            b"esds" => {
+                direct = Some(whole);
+                count = count.saturating_add(1);
+            }
+            _ => {}
+        }
+        rest = next;
+    }
+    let Some(chan) = chan else {
+        return Ok(());
+    };
+    let n = u32_at(chan, 20)
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_mul(20))
+        .and_then(|n| n.checked_add(24));
+    if chan.get(8) != Some(&0) || n != Some(chan.len()) {
+        return Err(Error::Malformed("chan"));
+    }
+    let esds = esds.or(direct.filter(|_| count == 1));
+    let order = esds
+        .and_then(asc)
+        .and_then(channel_config)
+        .and_then(config_order)
+        .ok_or(CHAN)?;
+    if agrees(chan, order) { Ok(()) } else { Err(CHAN) }
+}
+
+/// Whether the labels of the `chan` box `b` (its size is checked) are `order`.
+fn agrees(b: &[u8], order: &[u32]) -> bool {
+    let (Some(tag), Some(bitmap)) = (u32_at(b, 12), u32_at(b, 16)) else {
+        return false;
+    };
+    match tag {
+        // A mono label 42 is the C of configuration 1.
+        0 => b
+            .get(24..)
+            .unwrap_or_default()
+            .chunks_exact(20)
+            .map(|d| u32_at(d, 0).map(|l| if order.len() == 1 && l == 42 { 3 } else { l }))
+            .eq(order.iter().copied().map(Some)),
+        0x0001_0000 => {
+            bitmap >> 18 == 0
+                && (0..18u32)
+                    .filter(|&k| bitmap.checked_shr(k).is_some_and(|x| x & 1 == 1))
+                    .map(|k| k.saturating_add(1))
+                    .eq(order.iter().copied())
+        }
+        _ => tag_order(tag) == Some(order),
+    }
+}
+
+/// The labels of the layout tags that can agree with an AAC order.
+fn tag_order(tag: u32) -> Option<&'static [u32]> {
+    match tag {
+        0x0064_0001 => Some(&[3]),
+        0x0065_0002 => Some(&[1, 2]),
+        0x0072_0003 => Some(&[3, 1, 2]),
+        0x0074_0004 => Some(&[3, 1, 2, 9]),
+        0x0078_0005 => Some(&[3, 1, 2, 5, 6]),
+        0x007C_0006 => Some(&[3, 1, 2, 5, 6, 4]),
+        0x008E_0007 => Some(&[3, 1, 2, 5, 6, 9, 4]),
+        0x007F_0008 => Some(&[3, 7, 8, 1, 2, 5, 6, 4]),
+        _ => None,
+    }
+}
+
+/// The default order of an AAC `channelConfiguration` (ISO/IEC 14496-3 Table 1.19) as CoreAudio
+/// labels; none for 0 (a `program_config_element`) and 8 or above.
+fn config_order(config: u32) -> Option<&'static [u32]> {
+    match config {
+        1 => Some(&[3]),
+        2 => Some(&[1, 2]),
+        3 => Some(&[3, 1, 2]),
+        4 => Some(&[3, 1, 2, 9]),
+        5 => Some(&[3, 1, 2, 5, 6]),
+        6 => Some(&[3, 1, 2, 5, 6, 4]),
+        7 => Some(&[3, 7, 8, 1, 2, 5, 6, 4]),
+        _ => None,
+    }
+}
+
+/// The `channelConfiguration` of the `AudioSpecificConfig` `asc`: after the `audioObjectType` and
+/// the `samplingFrequencyIndex` with their escapes.
+fn channel_config(asc: &[u8]) -> Option<u32> {
+    let mut at = 0usize;
+    if bits(asc, &mut at, 5)? == 31 {
+        bits(asc, &mut at, 6)?;
+    }
+    if bits(asc, &mut at, 4)? == 15 {
+        bits(asc, &mut at, 24)?;
+    }
+    bits(asc, &mut at, 4)
+}
+
+/// The next `n` bits of `b` from bit `at`, most significant first.
+fn bits(b: &[u8], at: &mut usize, n: usize) -> Option<u32> {
+    let mut v = 0u32;
+    for _ in 0..n {
+        let byte = b.get(*at / 8)?;
+        let bit = byte.checked_shr(7u32.saturating_sub(u32::try_from(*at % 8).ok()?))?;
+        v = (v << 1) | u32::from(bit & 1);
+        *at = at.saturating_add(1);
+    }
+    Some(v)
 }
 
 /// The payload of the descriptor of tag `tag` at the start of `b`: a size of 1 to 4 bytes, 7 bits
@@ -365,7 +492,8 @@ mod tests {
 
     #[test]
     fn versions_1_and_2_rewritten() {
-        let chan = bx(b"chan", &[&[7; 12]]);
+        // A `Stereo` `chan`, the order of the `esds` (configuration 2).
+        let chan = bx(b"chan", &[&[0, 0, 0, 0, 0, 0x65, 0, 2], &[0; 8]]);
         let btrt = bx(b"btrt", &[&[9; 12]]);
         let source = [&chan[..], &wave(), &btrt].concat();
         let want = [&chan[..], &esds(), &btrt].concat();

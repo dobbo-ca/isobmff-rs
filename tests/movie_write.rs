@@ -2690,3 +2690,148 @@ fn tapt_errors() {
     assert_eq!(t.scaled((64, 48), (64 * 2048, 48)), no_scale);
     assert!(t.scaled((64, 48), (64 * 512, 48)).is_ok());
 }
+
+// ---- chan against the AAC channel order ----
+
+const STEREO: u32 = 0x0065_0002;
+const MONO: u32 = 0x0064_0001;
+const AAC_5_1: u32 = 0x007C_0006;
+const BITMAP: u32 = 0x0001_0000;
+
+/// The AAC LC `AudioSpecificConfig` of `channelConfiguration` `c`, at 48 kHz.
+fn asc_lc(c: u8) -> [u8; 2] {
+    [0x11, 0x80 | (c << 3)]
+}
+
+/// An `esds` with the `AudioSpecificConfig` `asc`.
+fn esds_asc(asc: &[u8]) -> Vec<u8> {
+    let dec = cat(&[&[5, asc.len() as u8], asc]);
+    let config = cat(&[&[0x40, 0x15], &[0; 11], &dec]);
+    let d4 = cat(&[&[4, config.len() as u8], &config]);
+    let es = cat(&[&[0, 1, 0], &d4]);
+    fbx(b"esds", 0, 0, &cat(&[&[3, es.len() as u8], &es]))
+}
+
+/// A `chan` with the layout `tag`, the `bitmap`, and one description for each label.
+fn chan_box(tag: u32, bitmap: u32, labels: &[u32]) -> Vec<u8> {
+    let d: Vec<u8> = labels
+        .iter()
+        .flat_map(|&l| words(&[l, 0, 0, 0, 0]))
+        .collect();
+    fbx(
+        b"chan",
+        0,
+        0,
+        &cat(&[&words(&[tag, bitmap, labels.len() as u32]), &d]),
+    )
+}
+
+/// A source with one audio track whose version 0 `mp4a` entry has `children`, and the entry.
+fn chan_entry(children: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
+    let entry = audio_entry(b"mp4a", 0, &cat(children));
+    let f = audio_source(2, b"soun", stsd_of(&[entry.clone()]), &[], None);
+    (f, entry)
+}
+
+#[test]
+fn chan_agrees_and_is_copied() {
+    let cfg = |c| esds_asc(&asc_lc(c));
+    // HE-AAC with explicit SBR signalling: the configuration is at bit 9, before the extension.
+    let he = esds_asc(&[0x2B, 0x11, 0x88]);
+    let stereo = chan_box(STEREO, 0, &[]);
+    for (esds, chan) in [
+        (cfg(2), Vec::new()),
+        (cfg(2), stereo.clone()),
+        (cfg(6), chan_box(AAC_5_1, 0, &[])),
+        (cfg(2), chan_box(BITMAP, 0x3, &[])),
+        (cfg(1), chan_box(BITMAP, 0x4, &[])),
+        (cfg(6), chan_box(0, 0, &[3, 1, 2, 5, 6, 4])),
+        (cfg(1), chan_box(0, 0, &[42])),
+        (he.clone(), stereo.clone()),
+    ] {
+        let (f, entry) = chan_entry(&[&esds, &chan]);
+        assert_eq!(copy_track(&f, 0).unwrap().entry(), entry);
+        // The `chan` first, as ffmpeg writes it.
+        let (f, entry) = chan_entry(&[&chan, &esds]);
+        assert_eq!(copy_track(&f, 0).unwrap().entry(), entry);
+    }
+    let (f, _) = chan_entry(&[&he, &chan_box(MONO, 0, &[])]);
+    assert_eq!(copy_track(&f, 0), Err(Error::Unsupported("chan")));
+}
+
+#[test]
+fn chan_refused() {
+    let cfg = |c| esds_asc(&asc_lc(c));
+    let (esds6, esds2) = (cfg(6), cfg(2));
+    let stereo = chan_box(STEREO, 0, &[]);
+    let (e0, e8, short, empty, fake) = (cfg(0), cfg(8), esds_asc(&[0x11]), esds_asc(&[]), esds());
+    let cases = [
+        // The ffmpeg case: a bitmap of 5.1 puts L R C LFE Ls Rs.
+        (&esds6, vec![chan_box(BITMAP, 0x3F, &[])]),
+        // `MPEG_5_1_A`, a count that differs, labels in the wrong order, an unused label.
+        (&esds6, vec![chan_box(0x0079_0006, 0, &[])]),
+        (&esds6, vec![stereo.clone()]),
+        (&esds6, vec![chan_box(0, 0, &[1, 2, 3, 4, 5, 6])]),
+        (&esds6, vec![chan_box(0, 0, &[0, 1, 2, 5, 6, 4])]),
+        (&esds2, vec![chan_box(0, 0, &[100, 2])]),
+        (&esds2, vec![chan_box(0, 0, &[1, 0xFFFF_FFFF])]),
+        // An unknown tag, a bitmap bit past 17, two direct `chan`.
+        (&esds2, vec![chan_box(0x1234_0002, 0, &[])]),
+        (&esds2, vec![chan_box(BITMAP, 0x4_0003, &[])]),
+        (&esds2, vec![stereo.clone(), stereo.clone()]),
+        // Configuration 0 and 8, and an `esds` that does not read.
+        (&e0, vec![stereo.clone()]),
+        (&e8, vec![stereo.clone()]),
+        (&short, vec![stereo.clone()]),
+        (&empty, vec![stereo.clone()]),
+        (&fake, vec![stereo.clone()]),
+    ];
+    for (esds, chans) in cases {
+        let chans = chans.concat();
+        let (f, _) = chan_entry(&[esds, &chans]);
+        assert_eq!(copy_track(&f, 0), Err(Error::Unsupported("chan")));
+    }
+    // No `esds` at all, and two of them.
+    let (f, _) = chan_entry(&[&stereo]);
+    assert_eq!(copy_track(&f, 0), Err(Error::Unsupported("chan")));
+    let (f, _) = chan_entry(&[&esds2, &esds2, &stereo]);
+    assert_eq!(copy_track(&f, 0), Err(Error::Unsupported("chan")));
+}
+
+#[test]
+fn chan_malformed() {
+    let esds2 = esds_asc(&asc_lc(2));
+    let mut v1 = chan_box(STEREO, 0, &[]);
+    v1[8] = 1;
+    let long = fbx(b"chan", 0, 0, &cat(&[&words(&[STEREO, 0, 0]), &[0]]));
+    let mut cut = chan_box(0, 0, &[1, 2]);
+    cut.truncate(cut.len() - 1);
+    let cut = cat(&[&words(&[cut.len() as u32]), &cut[4..]]);
+    for chan in [v1, long, cut] {
+        let (f, _) = chan_entry(&[&esds2, &chan]);
+        assert_eq!(copy_track(&f, 0), Err(Error::Malformed("chan")));
+    }
+}
+
+#[test]
+fn chan_in_wave_refused() {
+    let frma = bx(b"frma", b"mp4a");
+    let chan = chan_box(STEREO, 0, &[]);
+    let inner = cat(&[&frma, &esds_asc(&asc_lc(2)), &chan]);
+    let wave = bx(b"wave", &inner);
+    let entry = bx(
+        b"mp4a",
+        &cat(&[
+            &[0; 6],
+            &[0, 1],
+            &1u16.to_be_bytes(),
+            &[0; 6],
+            &[0, 2, 0, 16, 0xFF, 0xFE, 0, 0],
+            &(48000u32 << 16).to_be_bytes(),
+            &[0; 16],
+            &wave,
+        ]),
+    );
+    let f = audio_source(2, b"soun", stsd_of(&[entry]), &[], None);
+    assert_eq!(copy_track(&f, 0), Err(Error::Unsupported("mp4a children")));
+}
