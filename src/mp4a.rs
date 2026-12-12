@@ -294,7 +294,9 @@ fn agrees(b: &[u8], order: &[u32]) -> bool {
         0 => b
             .get(24..)
             .unwrap_or_default()
-            .chunks_exact(20)
+            .as_chunks::<20>()
+            .0
+            .iter()
             .map(|d| u32_at(d, 0).map(|l| if order.len() == 1 && l == 42 { 3 } else { l }))
             .eq(order.iter().copied().map(Some)),
         0x0001_0000 => {
