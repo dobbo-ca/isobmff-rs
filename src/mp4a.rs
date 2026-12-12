@@ -232,7 +232,7 @@ fn asc(b: &[u8]) -> Option<&[u8]> {
 /// The first `audioObjectType` (ISO/IEC 14496-3 1.6.2.1) in the `esds` box `b`.
 fn object_type(b: &[u8]) -> Option<u32> {
     let asc = asc(b)?;
-    let bits =u16::from_be_bytes([*asc.first()?, asc.get(1).copied().unwrap_or(0)]);
+    let bits = u16::from_be_bytes([*asc.first()?, asc.get(1).copied().unwrap_or(0)]);
     match bits >> 11 {
         31 if asc.len() > 1 => Some(u32::from((bits >> 5) & 0x3F).saturating_add(32)),
         31 => None,
@@ -241,7 +241,7 @@ fn object_type(b: &[u8]) -> Option<u32> {
 }
 
 /// A `chan` that is a direct child of the entry `children` must give the order of the `esds`
-/// `channelConfiguration` (docs/plans/2026-12-11-chan-order.md). `esds` is the one of a version 1
+/// `channelConfiguration` (docs/fmp4-writer.md, the `chan` rule). `esds` is the one of a version 1
 /// or 2 entry; for version 0 it is the one direct `esds`.
 fn chan(children: &[u8], esds: Option<&[u8]>) -> Result<(), Error> {
     let (mut chan, mut direct, mut count) = (None, None, 0usize);
@@ -277,7 +277,11 @@ fn chan(children: &[u8], esds: Option<&[u8]>) -> Result<(), Error> {
         .and_then(channel_config)
         .and_then(config_order)
         .ok_or(CHAN)?;
-    if agrees(chan, order) { Ok(()) } else { Err(CHAN) }
+    if agrees(chan, order) {
+        Ok(())
+    } else {
+        Err(CHAN)
+    }
 }
 
 /// Whether the labels of the `chan` box `b` (its size is checked) are `order`.
@@ -508,6 +512,30 @@ mod tests {
         assert_eq!(go(e), Ok(v0(2, 44100, &esds())));
         let e = patched(v2(0, &esds()), 68, &[0xAB; 4]);
         assert_eq!(go(e), Ok(v0(6, 48000, &esds())));
+    }
+
+    #[test]
+    fn chan_of_versions_1_and_2() {
+        // The ffmpeg case: a 5.1 bitmap (0x3F) against configuration 2, the `esds` in `wave`.
+        let body = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0x3F, 0, 0, 0, 0];
+        let bad = bx(b"chan", &[&body]);
+        refused(v1(&[&bad[..], &wave()].concat()), "chan");
+        refused(v2(0, &[&bad[..], &wave()].concat()), "chan");
+        // Version 1 of the `chan` box.
+        let v = bx(b"chan", &[&[1, 0, 0, 0, 0, 0x65, 0, 2], &[0; 8]]);
+        let e = v1(&[&v[..], &wave()].concat());
+        assert_eq!(go(e), Err(Error::Malformed("chan")));
+    }
+
+    #[test]
+    fn channel_config_escapes() {
+        // AAC LC, 48 kHz, configuration 2.
+        assert_eq!(channel_config(&[0x11, 0x90]), Some(2));
+        // `audioObjectType` 42 (31, then 10), `samplingFrequencyIndex` 3, configuration 2.
+        assert_eq!(channel_config(&[0xF9, 0x46, 0x40]), Some(2));
+        // `audioObjectType` 2, `samplingFrequencyIndex` 15 with the rate 48000, configuration 2.
+        assert_eq!(channel_config(&[0x17, 0x80, 0x5D, 0xC0, 0x10]), Some(2));
+        assert_eq!(channel_config(&[0x17, 0x80, 0x5D, 0xC0]), None);
     }
 
     #[test]
