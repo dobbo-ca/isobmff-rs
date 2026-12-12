@@ -2729,7 +2729,8 @@ fn chan_box(tag: u32, bitmap: u32, labels: &[u32]) -> Vec<u8> {
 /// A source with one audio track whose version 0 `mp4a` entry has `children`, and the entry.
 fn chan_entry(children: &[&[u8]]) -> (Vec<u8>, Vec<u8>) {
     let entry = audio_entry(b"mp4a", 0, &cat(children));
-    let f = audio_source(2, b"soun", stsd_of(&[entry.clone()]), &[], None);
+    let stsd = stsd_of(std::slice::from_ref(&entry));
+    let f = audio_source(2, b"soun", stsd, &[], None);
     (f, entry)
 }
 
