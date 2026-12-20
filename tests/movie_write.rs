@@ -74,6 +74,7 @@ fn spec<'a>(s: &'a Src, edits: &'a [Edit], start: u64) -> MovieSpec<'a> {
             mdcv: None,
             clli: None,
             amve: None,
+            dvvc: None,
             clap: None,
             tapt: None,
         },
@@ -331,6 +332,9 @@ fn round_trip_through_the_reader() {
     let mdcv_box = bx(b"mdcv", &(1..=24).collect::<Vec<u8>>());
     let clli_box = bx(b"clli", &[0, 1, 0, 2]);
     let amve_box = bx(b"amve", &[0, 0, 0, 1, 0, 2, 0, 3]);
+    // A Dolby Vision 10.4 record, level 9 (24 bytes).
+    let record = [&[1u8, 0, 0x14, 0x4D, 0x40, 0][..], &[0; 18]].concat();
+    let dvvc_box = bx(b"dvvC", &record);
     let crop = Clap {
         width_n: 60,
         width_d: 1,
@@ -346,6 +350,7 @@ fn round_trip_through_the_reader() {
     sp.video.mdcv = Some(&mdcv_box);
     sp.video.clli = Some(&clli_box);
     sp.video.amve = Some(&amve_box);
+    sp.video.dvvc = Some(&dvvc_box);
     sp.video.clap = Some(crop);
     let data: [&[u8]; 5] = [&[1, 2, 3], &[4], &[5, 6], &[7], &[8, 9]];
     let ops = [
@@ -391,22 +396,18 @@ fn round_trip_through_the_reader() {
         (b"av01", Some((64, 48)), 1)
     );
     let kinds: Vec<[u8; 4]> = e.boxes.iter().map(|p| p.kind.0).collect();
-    assert_eq!(
-        kinds,
-        [
-            *b"av1C", *b"colr", *b"clli", *b"mdcv", *b"amve", *b"pasp", *b"clap", *b"btrt"
-        ]
-    );
+    assert_eq!(kinds.concat(), b"av1CdvvCcolrcllimdcvamvepaspclapbtrt");
     let config = e.config().unwrap();
     assert_eq!(&config.kind.0, b"av1C");
     let payload = |r: isobmff::Extent| &f[r.offset as usize..(r.offset + r.length) as usize];
     assert_eq!(payload(config.range), &AV1C[..]);
     // The copied boxes are byte-equal (8-byte headers).
     for (b, i) in [
-        (&clli_box, 2),
-        (&mdcv_box, 3),
-        (&amve_box, 4),
-        (&pasp_box, 5),
+        (&dvvc_box, 1),
+        (&clli_box, 3),
+        (&mdcv_box, 4),
+        (&amve_box, 5),
+        (&pasp_box, 6),
     ] {
         let r = e.boxes[i].range;
         assert_eq!(
@@ -419,6 +420,7 @@ fn round_trip_through_the_reader() {
         v.counts,
         ChildCounts {
             av1c: 1,
+            dvvc: 1,
             colr_nclx: 1,
             pasp: 1,
             clap: 1,
@@ -429,6 +431,11 @@ fn round_trip_through_the_reader() {
             ..ChildCounts::default()
         }
     );
+    let d = v.dvvc.unwrap();
+    assert_eq!(&d.kind.0, b"dvvC");
+    assert_eq!(payload(d.whole), &dvvc_box[..]);
+    assert_eq!(payload(d.payload), &dvvc_box[8..]);
+    assert_eq!(v.dvcc, None);
     assert_eq!(
         v.colr,
         Some(Colr::Nclx {
@@ -763,6 +770,13 @@ fn errors_without_panics() {
     let mut sp = base;
     sp.video.mdcv = Some(&wrong);
     assert_eq!(new_err(&sp), bad("mdcv"));
+    let mut sp = base;
+    sp.video.dvvc = Some(&wrong);
+    assert_eq!(new_err(&sp), bad("dvvC"));
+    let dvcc = bx(b"dvcC", &[0; 24]);
+    let mut sp = base;
+    sp.video.dvvc = Some(&dvcc);
+    assert_eq!(new_err(&sp), bad("dvvC"));
 
     assert_eq!(
         push_err(&[], 1, ws(1, 0x0140_0000), &[1]),

@@ -270,6 +270,7 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             mdcv: child(&file, t, b"mdcv"),
             clli: child(&file, t, b"clli"),
             amve: child(&file, t, b"amve"),
+            dvvc: child(&file, t, b"dvvC"),
             clap: video.clap,
             tapt,
         },

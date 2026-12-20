@@ -870,6 +870,9 @@ pub struct Av1Track<'a> {
     pub clli: Option<&'a [u8]>,
     /// A whole `amve` box, copied as is.
     pub amve: Option<&'a [u8]>,
+    /// A whole `dvvC` box (Dolby Vision configuration), copied as is; written straight after
+    /// `av1C`. The caller builds its payload.
+    pub dvvc: Option<&'a [u8]>,
     /// A `clap` box, written from these values.
     pub clap: Option<Clap>,
     /// The source `tapt` ([`TrackAperture::read`]), scaled to the coded size of the copy
@@ -1353,6 +1356,7 @@ impl Audio<'_> {
 ///         mdcv: None,
 ///         clli: None,
 ///         amve: None,
+///         dvvc: None,
 ///         clap: None,
 ///         tapt: None,
 ///     },
@@ -1410,10 +1414,10 @@ impl<'a, W: Write> MovieWriter<'a, W> {
     /// `"tkhd"`, `"mdhd"`), a track id of 0 (`"tkhd"`), an `hdlr` that is not one whole box of
     /// handler `vide` or `pict` (`"hdlr"`), an `av1C` payload shorter than 4 bytes or not
     /// starting with `0x81` (`"av1C"`), an entry width or height of 0 (`"av01"`), and a `pasp`,
-    /// `mdcv`, `clli` or `amve` that is not one whole box of its type (its name), an audio track
-    /// id equal to the video's or another audio track's (`"track id"`), a `tref` of a written
-    /// track with an id other than 0 that is not the id of a written track (`"tref id"`), a
-    /// `tref` that is not whole (`"tref"`);
+    /// `mdcv`, `clli`, `amve` or `dvvC` that is not one whole box of its type (its name), an
+    /// audio track id equal to the video's or another audio track's (`"track id"`), a `tref` of
+    /// a written track with an id other than 0 that is not the id of a written track
+    /// (`"tref id"`), a `tref` that is not whole (`"tref"`);
     /// [`Error::Unsupported`] `timing` for a timescale of 0 or a `start` past `i64::MAX` (video
     /// or audio); [`Error::LimitExceeded`] `Alloc`; [`Error::Cancelled`].
     pub fn new(
@@ -1446,6 +1450,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             (b"mdcv", v.mdcv, "mdcv"),
             (b"clli", v.clli, "clli"),
             (b"amve", v.amve, "amve"),
+            (b"dvvC", v.dvvc, "dvvC"),
         ] {
             if let Some(b) = b {
                 check_box(kind, b, what)?;
@@ -1822,7 +1827,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         let mut cap = HEAD_FIXED;
         for b in [self.spec.mvhd, h.tkhd, h.mdhd, h.hdlr, v.av1c]
             .into_iter()
-            .chain([v.pasp, v.mdcv, v.clli, v.amve].into_iter().flatten())
+            .chain([v.pasp, v.mdcv, v.clli, v.amve, v.dvvc].into_iter().flatten())
         {
             cap = cap.checked_add(b.len()).ok_or_else(too_big)?;
         }
@@ -1985,8 +1990,9 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         o.close(trak)
     }
 
-    /// The `av01` sample entry (AV1-ISOBMFF 2.2.4): the 78 fixed bytes, then `av1C`, `colr`,
-    /// `clli`, `mdcv`, `amve`, `pasp`, `clap` and `btrt`.
+    /// The `av01` sample entry (AV1-ISOBMFF 2.2.4): the 78 fixed bytes, then `av1C`, `dvvC`
+    /// (next to `av1C`, as Dolby's ISO-BMFF specification places it), `colr`, `clli`, `mdcv`,
+    /// `amve`, `pasp`, `clap` and `btrt`.
     fn entry(&self, o: &mut Out, btrt: [u32; 3]) -> Result<(), Error> {
         let v = &self.spec.video;
         let at = o.open(b"av01");
@@ -2007,6 +2013,9 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         let c = o.open(b"av1C");
         o.bytes(v.av1c);
         o.close(c)?;
+        if let Some(b) = v.dvvc {
+            o.bytes(b);
+        }
         o.bytes(&colr_nclx(v.colr)?);
         for b in [v.clli, v.mdcv, v.amve, v.pasp].into_iter().flatten() {
             o.bytes(b);
