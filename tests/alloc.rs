@@ -258,6 +258,7 @@ fn writer_peak(n: usize) -> usize {
             mdcv: None,
             clli: None,
             amve: None,
+            dvvc: None,
             clap: None,
             tapt: None,
         },

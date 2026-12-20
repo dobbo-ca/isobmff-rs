@@ -9,7 +9,8 @@
 //! `av01`, and writes that track again with `isobmff::MovieWriter`: the same sample bytes, decode
 //! times, durations and sync samples, the source `mvhd`, `tkhd`, `mdhd`, `hdlr` and edit list, the
 //! entry's `av1C`, first `nclx` `colr` (or code points 2/2/2 when there is none), `pasp`, `mdcv`,
-//! `clli`, `amve` and `clap`, the source `tapt` (unscaled: the copy keeps the coded size) and the
+//! `clli`, `amve`, `dvvC` and `clap`, the source `tapt` (unscaled: the copy keeps the coded size)
+//! and the
 //! `udta`, `meta` and `uuid` boxes of `isobmff::RawHead::read` (none, and `raw not copied` on
 //! stderr, when a `meta` has an `iloc` that points at file offsets). The video edit list is passed through unchanged, an empty edit
 //! included; it does not go through `isobmff::copy_edits`. A fragment starts at every sync sample. The last sample's duration
@@ -270,6 +271,7 @@ fn run(input: &str, output: &str) -> Result<Outcome, String> {
             mdcv: child(&file, t, b"mdcv"),
             clli: child(&file, t, b"clli"),
             amve: child(&file, t, b"amve"),
+            dvvc: child(&file, t, b"dvvC"),
             clap: video.clap,
             tapt,
         },

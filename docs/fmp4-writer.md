@@ -33,6 +33,7 @@ pub struct Av1Track<'a> {
     pub colr: Nclx,                                // always written
     pub pasp: Option<&'a [u8]>, pub mdcv: Option<&'a [u8]>,
     pub clli: Option<&'a [u8]>, pub amve: Option<&'a [u8]>,   // whole boxes, copied byte for byte
+    pub dvvc: Option<&'a [u8]>,                // whole dvvC box, copied; written after av1C
     pub clap: Option<Clap>,                        // written from the values
     pub tapt: Option<TrackAperture>,               // source tapt, scaled; written after tkhd
 }
@@ -167,9 +168,9 @@ is carried.
 
 The `av01` sample entry (AV1-ISOBMFF 2.2.4): `data_reference_index` 1, `entry_width` and
 `entry_height`, resolution 72 dpi (`0x00480000`), `frame_count` 1, compressorname `"\012AOM Coding"`,
-depth `0x0018`, `pre_defined` -1. Then its children in this order: `av1C`, `colr` `nclx`, `clli`,
-`mdcv`, `amve`, `pasp`, `clap`, `btrt`. Neither specification fixes an order; this is the order
-ffmpeg's mov muxer writes.
+depth `0x0018`, `pre_defined` -1. Then its children in this order: `av1C`, `dvvC`, `colr` `nclx`, `clli`,
+`mdcv`, `amve`, `pasp`, `clap`, `btrt`. Neither AV1 specification fixes an order; this is the order
+ffmpeg's mov muxer writes, except `dvvC`, which Dolby's ISO-BMFF specification puts next to `av1C`.
 
 `btrt` (14496-12 8.5.2.2): `bufferSizeDB` is the largest sample; `maxBitrate` is 8 times the most
 bytes of the samples whose decode time is in a 1-second window `(p - timescale, p]` ending at a
@@ -484,7 +485,7 @@ later reference starts where the one before ends
 | A fragment duration within `u32` (`subsegment_duration`) | 14496-12 8.16.3 | `Unsupported("fragment duration")` |
 | At most `min(max_fragments, 65 535)` fragments (`reference_count` is 16 bits) | 14496-12 8.16.3 | `LimitExceeded(Fragments)` |
 | Decode times within `i64` (what the reader takes); timescales not 0 | - | `Unsupported("timing")` |
-| `mvhd`, `tkhd`, `mdhd` version 0 or 1 of the exact size; track id not 0; `hdlr` one whole box with handler `vide` or `pict`; `av1C` payload at least 4 bytes starting with `0x81`; entry size not 0; `pasp`, `mdcv`, `clli`, `amve` each one whole box of its type | 14496-12 8.3.2, 8.4.2, 8.2.2; AV1-ISOBMFF 2.3 | `Malformed("mvhd")` and so on, by name |
+| `mvhd`, `tkhd`, `mdhd` version 0 or 1 of the exact size; track id not 0; `hdlr` one whole box with handler `vide` or `pict`; `av1C` payload at least 4 bytes starting with `0x81`; entry size not 0; `pasp`, `mdcv`, `clli`, `amve`, `dvvC` each one whole box of its type | 14496-12 8.3.2, 8.4.2, 8.2.2; AV1-ISOBMFF 2.3 | `Malformed("mvhd")` and so on, by name |
 | The sink fails | - | `Io(kind)` |
 
 Every sum and conversion is checked; a time that needs 64 bits switches `mvhd`, `tkhd`, `mdhd`,
