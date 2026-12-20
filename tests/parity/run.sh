@@ -2,9 +2,10 @@
 # Parity gates of isobmff-rs (docs/parity.md). CI only, called by .github/ci/Dockerfile from the
 # repo root; the corpus is the BuildKit cache mount of fetch.sh at /data: the source variants that
 # /data.list (fetch.sh <list>, one "name<TAB>key" line per source) names, under /data/v/<key>/<name>.
-#   run.sh gather <dst>          seeds for the fuzz targets: the first 65536 bytes of every corpus
-#                                file and of tests/data/fuzz-grown/* (if present), each named by
-#                                its path with / replaced by __
+#   run.sh gather <dst>          seeds for the fuzz targets (data stage of the Dockerfile): the first
+#                                65536 bytes of every corpus file, the MP4 files up to 1 MiB whole,
+#                                each named by its path with / replaced by __; fails when a source
+#                                of /data.list is missing or no seed was cut
 #   run.sh full <report-dir>     gates 1-5 of docs/parity.md; the report is summary.md, *.diff and
 #                                a `status` written by the caller (0 only when every gate passed)
 #   run.sh ref <out-dir>         isobmff-oracle (x86_64) on the libheif and libavif test data
@@ -46,13 +47,17 @@ flat() {
 
 gather() {
   mkdir -p "$1"
+  while IFS=$tab read -r name key; do
+    [ -d "$D/v/$key/$name" ] || { echo "seed source missing: $D/v/$key/$name" >&2; return 1; }
+  done < "$LIST"
   corpus "$1" 65536
-  [ -d tests/data/fuzz-grown ] && find tests/data/fuzz-grown -type f ! -name '.*' | flat "$1" tests/data 65536
   # MP4 files up to 1 MiB whole: the moov box is often past the first 64 KiB.
   while IFS=$tab read -r name key; do
     case $name in mp4-*) find "$D/v/$key/$name" -type f -size -1048577c | flat "$1" "$D/v/$key" ;; esac
   done < "$LIST"
-  return 0
+  n=$(ls "$1" | wc -l)
+  echo "corpus seeds: $n"
+  [ "$n" -gt 0 ]
 }
 
 run() { "$@" || { echo "FAILED: $*" >&2; bad=1; }; }
