@@ -53,7 +53,6 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: fuzz
-          build-args: CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
           load: true
           push: false
           tags: isobmff-fuzz:local
@@ -67,12 +66,13 @@ jobs:
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
-      # Seeds: the first 64 KiB of every corpus file (tests/fuzz/seeds, gathered in the image build)
-      # and the fuzz-grown files; new inputs go to the first corpus dir.
+      # Seeds: the first 64 KiB of every corpus file (tests/fuzz/seeds, cut in the data layer of the
+      # image build; their count is printed here, as a cached build prints nothing) and the
+      # fuzz-grown files; new inputs go to the first corpus dir.
       - run: |
           mkdir -p corpus/${{ matrix.target }}
           docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} isobmff-fuzz:local \
-            sh -c 'mkdir -p tests/data/fuzz-grown tests/fuzz/payload-seeds/$TARGET && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds tests/fuzz/payload-seeds/$TARGET tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
+            sh -c 'echo "corpus seeds $TARGET: $(ls tests/fuzz/seeds | wc -l)" && mkdir -p tests/data/fuzz-grown tests/fuzz/payload-seeds/$TARGET && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds tests/fuzz/payload-seeds/$TARGET tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
           docker cp corpus fuzz:/src/tests/fuzz/
           docker start -a fuzz
       - if: failure()

@@ -148,21 +148,27 @@ RUN gcc -O2 -std=gnu99 -Wall -c -o /tmp/avif_dump.o /c/avif_dump.c $(pkg-config 
 
 # The public corpus (tests/parity/corpus.toml: blobless sparse checkouts at pinned commits) in a
 # cache mount, so a build downloads it once. sharing=locked: two builds never download at once.
-# Only the list of the source variants of this corpus.toml (fetch.sh: v/<key>/<name>, written once,
-# never changed) reaches the layer, so branches with different corpus.toml files share the cache
+# Of the corpus itself, only the list of the source variants of this corpus.toml (fetch.sh:
+# v/<key>/<name>, written once, never changed) and the fuzz seeds cut from it (below) reach the
+# layer, so branches with different corpus.toml files share the cache
 # without seeing each other's files; the stages that read the corpus mount the same cache
 # and depend on this stage through that list. git-lfs is for the LFS sources.
 # A cache mount is not saved to the Actions cache, and each hosted job starts a new builder, so the
 # mount is empty there. CORPUS_RUN (the workflow run id) makes the fetch run again in each build,
 # so a fetch layer restored from the Actions cache never leaves the readers with an empty mount.
+# The fuzz seeds (/seeds, tests/parity/run.sh gather) are cut in the same RUN from the mount just
+# fetched and kept in the layer, not the mount, so a layer restored from the Actions cache still
+# has them; a missing source fails the build. The fuzz stage reads only /seeds, so fuzz.yml does
+# not set CORPUS_RUN.
 FROM debian:bookworm-slim AS data
 RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-COPY tests/parity/fetch.sh tests/parity/corpus.toml /parity/
+COPY tests/parity/fetch.sh tests/parity/corpus.toml tests/parity/run.sh /parity/
 ARG CORPUS_RUN=0
 RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked \
     echo "corpus run $CORPUS_RUN" && sh /parity/fetch.sh /parity/corpus.toml /data /data.list \
-    && cat /data.list
+    && cat /data.list \
+    && sh /parity/run.sh gather /seeds
 
 # The reference trees of isobmff-rs on the libheif and libavif test data (x86_64, one thread):
 # what the aarch64 oracle must reproduce byte for byte.
@@ -303,14 +309,13 @@ RUN rustup toolchain install nightly --profile minimal \
     && cargo install cargo-fuzz --locked --version 0.13.1
 ENV CARGO_NET_OFFLINE=true
 
-# Seeds are the first 64 KiB of every corpus file (tests/fuzz/seeds, gathered here from the data
-# cache mount, not kept in git) plus tests/data/fuzz-grown if present.
+# Seeds are the first 64 KiB of every corpus file, the MP4 files up to 1 MiB whole (tests/fuzz/seeds,
+# not kept in git), copied from the /seeds of the data layer, not read from the cache mount, which is
+# empty when the data layer comes from the Actions cache. Fuzz-grown files are added by fuzz.yml.
 FROM fuzz-tools AS fuzz
 COPY . .
-COPY --from=data /data.list /data.list
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
-    sh tests/parity/run.sh gather tests/fuzz/seeds \
-    && cargo +nightly fuzz build --fuzz-dir tests/fuzz
+COPY --from=data /seeds/ tests/fuzz/seeds/
+RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz
 
 # Benchmark (bench.yml): libheif and libavif (C oracles, bench mode) and examples/bench on the same
 # corpus, in one container, so the ratio compares the same machine. BENCH_RUN changes per run, so
