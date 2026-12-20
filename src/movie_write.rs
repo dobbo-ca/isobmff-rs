@@ -1827,7 +1827,11 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         let mut cap = HEAD_FIXED;
         for b in [self.spec.mvhd, h.tkhd, h.mdhd, h.hdlr, v.av1c]
             .into_iter()
-            .chain([v.pasp, v.mdcv, v.clli, v.amve, v.dvvc].into_iter().flatten())
+            .chain(
+                [v.pasp, v.mdcv, v.clli, v.amve, v.dvvc]
+                    .into_iter()
+                    .flatten(),
+            )
         {
             cap = cap.checked_add(b.len()).ok_or_else(too_big)?;
         }
