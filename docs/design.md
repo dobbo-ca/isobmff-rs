@@ -721,7 +721,7 @@ Spec of the oracle output: docs/parity.md. Summary:
 - `Heif::image` and `primary_image` take no `Limits`; their small result vectors are bounded by
   the already-charged parse and are not charged again.
 
-## Metadata is kept (owner rule 2026-11-19)
+## Metadata is kept (rule of 2026-11-19)
 
 The item graph exposes and keeps every item, property, reference and entity group: Exif, XMP,
 ICC and nclx, gain-map items, depth, thumbnails, and unknown items and properties as raw byte

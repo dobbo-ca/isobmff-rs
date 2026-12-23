@@ -129,7 +129,7 @@ pub(crate) fn parse(ctx: &Ctx<'_>, hdr: &BoxHeader) -> Result<Meta, Error> {
             b"iprp" => once(&mut iprp, iprp::parse(ctx, p, 1)?, "iprp")?,
             b"grpl" => once(&mut groups, grpl::parse(ctx, p, 1, &mut ids)?, "grpl")?,
             _ => {
-                // Kept, not parsed (owner rule: metadata is never dropped).
+                // Kept, not parsed (rule: metadata is never dropped).
                 keep(ctx, &mut other, &h)?;
             }
         }
