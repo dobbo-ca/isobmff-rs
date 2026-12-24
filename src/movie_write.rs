@@ -198,7 +198,7 @@ struct Group {
 /// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edits and the decode time of its
 /// first sample. The writer writes the headers with new durations, the entry, `hdlr`, media
 /// header and `sgpd` byte for byte (a QuickTime `mp4a` entry of version 1 or 2 as version 0; an
-/// `apac` entry of any version as it is), the
+/// `apac` entry, of version 0 or 1 only, as it is), the
 /// edits, and one `sbgp` per grouping type in each `traf`,
 /// cut from the source runs by sample number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,7 +240,8 @@ impl CopiedTrack {
     ///
     /// An `mp4a` entry of QuickTime sound description version 1 or 2 becomes the version 0 entry
     /// with the same `esds` ([`CopiedTrack::entry`]). An `apac` entry (Apple Positional Audio
-    /// Codec) and its children are copied byte for byte; nothing inside it is read.
+    /// Codec) of sound description version 0 or 1 in an `stsd` of version 0 is copied byte for
+    /// byte; only its version is read.
     ///
     /// # Errors
     ///
@@ -255,7 +256,9 @@ impl CopiedTrack {
     /// `"mp4a size"`, `"mp4a reserved"`,
     /// `"mp4a revision"`, `"mp4a vendor"`, `"mp4a sample size"`, `"mp4a compression id"`,
     /// `"mp4a packet size"`, `"mp4a v2 fields"`, `"mp4a esds count"`, `"mp4a children"`,
-    /// `"mp4a flags"`, `"mp4a channel count"` or `"mp4a rate"`; `"sdtp"`, `"padb"`,
+    /// `"mp4a flags"`, `"mp4a channel count"` or `"mp4a rate"`; `"apac stsd version"` for an
+    /// `apac` entry in an `stsd` of a version other than 0, `"apac version"` for one of sound
+    /// description version 2 or higher or too short to hold a version; `"sdtp"`, `"padb"`,
     /// `"stdp"`, `"subs"`, `"stps"`, `"stsh"`, `"saiz"` or `"saio"` for that box in the track or
     /// its `traf` boxes; `"fragment sample groups"` for an `sgpd` or `sbgp` in a `traf`;
     /// `"group index"` for an `sbgp` `group_description_index` above 0xFFFF; `"edit list"` for
@@ -343,6 +346,15 @@ impl CopiedTrack {
         let mut entry = read_extent(&mut r, &budget, entry.range)?;
         if apac {
             check_box(b"apac", &entry, "apac")?;
+            // The writer writes `stsd` version 0, so another version would change the meaning
+            // of the entry. Sound description version 2 has not been checked to play under an
+            // ISO brand.
+            if track.stsd_version != 0 {
+                return Err(Error::Unsupported("apac stsd version"));
+            }
+            if !matches!(entry.get(16..18), Some([0, 0 | 1])) {
+                return Err(Error::Unsupported("apac version"));
+            }
         } else if audio {
             check_box(b"mp4a", &entry, "mp4a")?;
             entry = mp4a::written(&budget, entry)?;

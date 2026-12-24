@@ -2869,9 +2869,13 @@ fn payload(trak: &[u8], kind: &[u8; 4]) -> usize {
     find(trak, kind) + 8
 }
 
-/// A video track, an AAC track (id 2) with a `fall` reference to the `apac` track (id 3), which
-/// is disabled, in alternate group 1, in language `eng`, with sync samples 1 and 4.
-fn apac_source() -> Vec<u8> {
+/// A video track, an AAC track and an `apac` track in alternate group 1, in language `eng`, with
+/// sync samples 1 and 4. Without `apac_first`, the AAC track (id 2) has a `fall` reference to the
+/// `apac` track (id 3), which is disabled. With it, the layout reported for camera files: the
+/// `apac` track (id 2) comes first, is enabled and has the `fall` reference to the AAC track
+/// (id 3).
+fn apac_source(apac_first: bool) -> Vec<u8> {
+    let (aac_id, apac_id) = if apac_first { (3, 2) } else { (2, 3) };
     let video = Trak::video(
         1,
         &[
@@ -2896,16 +2900,29 @@ fn apac_source() -> Vec<u8> {
         t.trak_extra.push(edts_v0(&[(118, 0)]));
         t
     };
-    let mut aac = audio(2, mp4a(), &[]);
-    aac.trak_extra.push(tref_box(&[(b"fall", words(&[3]))]));
+    let mut aac = audio(aac_id, mp4a(), &[]);
     let extra = [stss(&[1, 4]), roll_sgpd(), sbgp_box(&[(6, 1)])];
-    let mut apac = audio(3, apac_entry(), &extra).build();
+    let mut apac = audio(apac_id, apac_entry(), &extra);
+    if apac_first {
+        apac.trak_extra
+            .push(tref_box(&[(b"fall", words(&[aac_id]))]));
+    } else {
+        aac.trak_extra
+            .push(tref_box(&[(b"fall", words(&[apac_id]))]));
+    }
+    let mut apac = apac.build();
     let tkhd = payload(&apac, b"tkhd");
-    apac[tkhd + 3] = 2;
+    if !apac_first {
+        apac[tkhd + 3] = 2;
+    }
     apac[tkhd + 35] = 1;
     let mdhd = payload(&apac, b"mdhd");
     apac[mdhd + 20..mdhd + 22].copy_from_slice(&0x15C7u16.to_be_bytes());
-    mp4(&moov(&[video.build(), aac.build(), apac], &[]), 64)
+    let mut traks = [video.build(), aac.build(), apac];
+    if apac_first {
+        traks.swap(1, 2);
+    }
+    mp4(&moov(&traks, &[]), 64)
 }
 
 fn samples_of(f: &[u8], t: &isobmff::Track) -> Vec<Sample> {
@@ -2917,7 +2934,44 @@ fn samples_of(f: &[u8], t: &isobmff::Track) -> Vec<Sample> {
 
 #[test]
 fn apac_copied_next_to_aac() {
-    let source = apac_source();
+    check_apac_copy(false);
+}
+
+#[test]
+fn apac_first_and_enabled_copied() {
+    check_apac_copy(true);
+}
+
+#[test]
+fn apac_versions_0_and_1_only() {
+    let read = |entry: Vec<u8>| {
+        let f = audio_source(2, b"soun", stsd_of(&[entry]), &[], None);
+        copy_track(&f, 0).map(|_| ())
+    };
+    let refused = Err(Error::Unsupported("apac version"));
+    assert_eq!(read(audio_entry(b"apac", 0, &[])), Ok(()));
+    assert_eq!(read(audio_entry(b"apac", 1, &[0; 16])), Ok(()));
+    assert_eq!(read(audio_entry(b"apac", 2, &[0; 36])), refused);
+    assert_eq!(read(audio_entry(b"apac", 3, &[])), refused);
+    assert_eq!(read(audio_entry(b"apac", 0x100, &[])), refused);
+    // 17 bytes: the entry ends inside its version.
+    assert_eq!(read(bx(b"apac", &[0; 9])), refused);
+}
+
+#[test]
+fn apac_stsd_version_refused() {
+    let entry = audio_entry(b"apac", 1, &[0; 16]);
+    let stsd = fbx(b"stsd", 1, 0, &cat(&[&words(&[1]), &entry]));
+    let f = audio_source(2, b"soun", stsd, &[], None);
+    let refused = Err(Error::Unsupported("apac stsd version"));
+    assert_eq!(copy_track(&f, 0).map(|_| ()), refused);
+}
+
+fn check_apac_copy(apac_first: bool) {
+    let source = apac_source(apac_first);
+    // Track index 0 is the video.
+    let (aac, apac) = if apac_first { (2, 1) } else { (1, 2) };
+    let referrer = if apac_first { apac } else { aac };
     let sm = parse(&source);
     let c = AtomicBool::new(false);
     let d = Limits::default();
@@ -2926,7 +2980,7 @@ fn apac_copied_next_to_aac() {
         copy_track(&source, 1).unwrap(),
         copy_track(&source, 2).unwrap(),
     ];
-    assert_eq!(audio[1].entry(), apac_entry());
+    assert_eq!(audio[apac - 1].entry(), apac_entry());
     let s = src(1000, 600);
     let mut sp = spec(&s, &[], 0);
     sp.audio = &audio;
@@ -2966,14 +3020,17 @@ fn apac_copied_next_to_aac() {
             assert_eq!(bytes(&f, g.range), bytes(&source, s.range));
         }
     }
-    let sync: Vec<bool> = samples_of(&f, &m.tracks[2])
+    let sync: Vec<bool> = samples_of(&f, &m.tracks[apac])
         .iter()
         .map(|s| s.sync)
         .collect();
     assert_eq!(sync, [true, false, false, true, false, false]);
-    let tref = tref_box(&[(b"fall", words(&[3]))]);
-    assert_eq!(bytes(&f, m.tracks[1].raw.tref[0]), &tref[..]);
+    let want = sm.tracks[referrer].raw.tref[0];
+    assert_eq!(
+        bytes(&f, m.tracks[referrer].raw.tref[0]),
+        bytes(&source, want)
+    );
     let roll = roll_sgpd();
     let sgpd = |(k, e): &(isobmff::FourCc, Extent)| k.0 == *b"sgpd" && bytes(&f, *e) == &roll[..];
-    assert!(m.tracks[2].other_boxes.iter().any(sgpd));
+    assert!(m.tracks[apac].other_boxes.iter().any(sgpd));
 }

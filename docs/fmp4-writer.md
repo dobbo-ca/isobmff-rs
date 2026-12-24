@@ -308,6 +308,7 @@ It accepts only what has been checked to play, and QuickTime `mp4a` entries (bel
 | a `tapt` in the track | `Unsupported("tapt")` |
 | an audio track with other than one `stsd` entry | `Unsupported("sample entries")` |
 | an audio entry other than `mp4a` or `apac` | `Unsupported("sample entry")` |
+| an `apac` of sound description version 2 or higher, or in an `stsd` of a version other than 0 (below) | `Unsupported("apac version")`, `Unsupported("apac stsd version")` |
 | a `meta` or `tmcd` track with other than one `stsd` entry | `Unsupported("track entries")` |
 | a `meta` entry other than `mebx`, a `tmcd` entry other than `tmcd` | `Unsupported("track entry")` |
 | a track with a box outside the list above or in another parent, with several media headers, or, for `meta` and `tmcd`, with none | `Unsupported("track box")` |
@@ -361,8 +362,13 @@ terminator of `wave`.
 ### `apac` entries
 
 An `apac` track (Apple Positional Audio Codec, the second audio track of an iPhone spatial audio
-video) is copied like `mp4a`, but its sample entry, children included, is never read or
-rewritten, whatever its sound description version. The `tkhd` flags and alternate group, the
+video) is copied like `mp4a`, but its sample entry, children included, is never rewritten, and
+only its version is read. It is copied when the `stsd` version is 0 and the sound description
+version is 0 or 1 (QuickTime). Another `stsd` version is `Unsupported("apac stsd version")`,
+since the writer writes version 0. A sound description version of 2 or higher, or an entry too
+short to hold one, is `Unsupported("apac version")`: a version 2 entry kept under an ISO brand
+has not been checked to play (an AAC one was not opened by Apple's `afinfo`). The `tkhd` flags
+and alternate group, the
 `mdhd` language and, with [`RawHead`], the `tref` (for example a `fall` reference between the two
 audio tracks) are the source's. `elng`, `sdtp` and other boxes outside the list above are refused
 as for `mp4a`. Tested on synthetic files only, not on a camera file.
