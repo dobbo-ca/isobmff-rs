@@ -366,9 +366,10 @@ video) is copied like `mp4a`, but its sample entry, children included, is never 
 only its version is read. It is copied when the `stsd` version is 0 and the sound description
 version is 0 or 1 (QuickTime). Another `stsd` version is `Unsupported("apac stsd version")`,
 since the writer writes version 0. A sound description version of 2 or higher, or an entry too
-short to hold one, is `Unsupported("apac version")`: a version 2 entry kept under an ISO brand
-has not been checked to play (an AAC one was not opened by Apple's `afinfo`). The `tkhd` flags
-and alternate group, the
+short to hold one, is `Unsupported("apac version")`. The limit comes from AAC entries kept
+under an ISO brand on macOS: AVFoundation read the version 1 entries but found no audio track
+with a version 2 entry, and `afinfo` opened neither. So a copied version 1 `apac` entry can
+still fail in tools that behave like `afinfo`. The `tkhd` flags and alternate group, the
 `mdhd` language and, with [`RawHead`], the `tref` (for example a `fall` reference between the two
 audio tracks) are the source's. `elng`, `sdtp` and other boxes outside the list above are refused
 as for `mp4a`. Tested on synthetic files only, not on a camera file.
