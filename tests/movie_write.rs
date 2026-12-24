@@ -2866,7 +2866,7 @@ fn apac_entry() -> Vec<u8> {
 
 /// Where the payload of the first box `kind` of `trak` starts.
 fn payload(trak: &[u8], kind: &[u8; 4]) -> usize {
-    find(trak, kind) + 4
+    find(trak, kind) + 8
 }
 
 /// A video track, an AAC track (id 2) with a `fall` reference to the `apac` track (id 3), which
