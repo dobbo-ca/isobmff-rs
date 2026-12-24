@@ -130,6 +130,8 @@ pub struct Track {
     /// The raw boxes among the children of the `trak` (`udta`, `meta`, `uuid`, `tref`, `tapt`).
     pub raw: RawBoxes,
     st: Stbl,
+    /// The `stsd` version.
+    pub(crate) stsd_version: u8,
     /// The `trex` defaults of `mvex`.
     trex: Option<frag::Trex>,
     /// One per `trun` of the fragments, in file order.
@@ -1063,6 +1065,7 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
     let md: Mdia = mdia.ok_or(Error::Malformed("mdia"))?;
     let visual = matches!(&md.handler.0, b"vide" | b"pict" | b"auxv");
     let entries = parse_stsd(ctx, &md.stsd, visual, props)?;
+    let (stsd_version, ..) = full_header("stsd", ctx.slice(md.stsd.payload())?)?;
     Ok(Track {
         id: tk.id,
         flags: tk.flags,
@@ -1084,6 +1087,7 @@ fn parse_trak(ctx: &Ctx<'_>, h: &BoxHeader, props: &mut usize) -> Result<Track, 
         fragment_other_from: 0,
         raw,
         st: md.st,
+        stsd_version,
         trex: None,
         runs: Vec::new(),
         end_dts: 0,
