@@ -307,7 +307,7 @@ It accepts only what has been checked to play, and QuickTime `mp4a` entries (bel
 | handler other than `soun`, `meta` or `tmcd` | `Unsupported("handler")` |
 | a `tapt` in the track | `Unsupported("tapt")` |
 | an audio track with other than one `stsd` entry | `Unsupported("sample entries")` |
-| an audio entry other than `mp4a` | `Unsupported("sample entry")` |
+| an audio entry other than `mp4a` or `apac` | `Unsupported("sample entry")` |
 | a `meta` or `tmcd` track with other than one `stsd` entry | `Unsupported("track entries")` |
 | a `meta` entry other than `mebx`, a `tmcd` entry other than `tmcd` | `Unsupported("track entry")` |
 | a track with a box outside the list above or in another parent, with several media headers, or, for `meta` and `tmcd`, with none | `Unsupported("track box")` |
@@ -357,6 +357,15 @@ fixed field 0, then the source children in order, byte for byte, with `wave` rep
 `esds`. Lost: the version, the compression ID, the packet and frame sizes of version 1 and
 `constLPCMFramesPerAudioPacket` of version 2 (any value), the flags, and the `frma`, `mp4a` and
 terminator of `wave`.
+
+### `apac` entries
+
+An `apac` track (Apple Positional Audio Codec, the second audio track of an iPhone spatial audio
+video) is copied like `mp4a`, but its sample entry, children included, is never read or
+rewritten, whatever its sound description version. The `tkhd` flags and alternate group, the
+`mdhd` language and, with [`RawHead`], the `tref` (for example a `fall` reference between the two
+audio tracks) are the source's. `elng`, `sdtp` and other boxes outside the list above are refused
+as for `mp4a`. Tested on synthetic files only, not on a camera file.
 
 ### Copied and rebuilt
 

@@ -191,13 +191,14 @@ struct Group {
     runs: Vec<(u32, u32)>,
 }
 
-/// A track copied from the source, read for a [`MovieWriter`] that copies it: `mp4a` audio,
-/// `mebx` timed metadata (handler `meta`) or `tmcd` time code (handler `tmcd`). It holds owned
+/// A track copied from the source, read for a [`MovieWriter`] that copies it: `mp4a` or `apac`
+/// audio, `mebx` timed metadata (handler `meta`) or `tmcd` time code (handler `tmcd`). It holds owned
 /// copies of its `tkhd` and `mdhd` payloads, its `hdlr` and sample entry (whole boxes), for a
 /// `meta` or `tmcd` track its media header (`gmhd`, `nmhd` or `sthd`, whole), the `sgpd` boxes
 /// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edits and the decode time of its
 /// first sample. The writer writes the headers with new durations, the entry, `hdlr`, media
-/// header and `sgpd` byte for byte (a QuickTime `mp4a` entry of version 1 or 2 as version 0), the
+/// header and `sgpd` byte for byte (a QuickTime `mp4a` entry of version 1 or 2 as version 0; an
+/// `apac` entry of any version as it is), the
 /// edits, and one `sbgp` per grouping type in each `traf`,
 /// cut from the source runs by sample number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,7 +220,7 @@ pub struct CopiedTrack {
 }
 
 impl CopiedTrack {
-    /// Reads `track` (handler `soun` with one `mp4a` sample entry, `meta` with one `mebx` entry
+    /// Reads `track` (handler `soun` with one `mp4a` or `apac` sample entry, `meta` with one `mebx` entry
     /// or `tmcd` with one `tmcd` entry) of `movie` from `r`, the file it was parsed from. It
     /// reads the header boxes, the entry, the media header of a `meta` or `tmcd` track, the
     /// `sgpd` and `sbgp` boxes of `stbl` and the table entries of every sample (O(samples),
@@ -238,14 +239,15 @@ impl CopiedTrack {
     /// an ISO/IEC 14496-12 media header; it is copied as QuickTime writes it.
     ///
     /// An `mp4a` entry of QuickTime sound description version 1 or 2 becomes the version 0 entry
-    /// with the same `esds` ([`CopiedTrack::entry`]).
+    /// with the same `esds` ([`CopiedTrack::entry`]). An `apac` entry (Apple Positional Audio
+    /// Codec) and its children are copied byte for byte; nothing inside it is read.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`]: `"handler"` for a handler other than `soun`, `meta` or `tmcd`;
     /// `"tapt"` for a track with a `tapt`; `"sample entries"` for an audio track with other than
     /// one `stsd` entry, `"track entries"` for the same in a `meta` or `tmcd` track;
-    /// `"sample entry"` for an audio entry other than `mp4a`, `"track entry"` for a `meta` entry
+    /// `"sample entry"` for an audio entry other than `mp4a` or `apac`, `"track entry"` for a `meta` entry
     /// other than `mebx` or a `tmcd` entry other than `tmcd`; `"track box"` for a track with a
     /// box outside the list above, in another parent, or with another number of media headers;
     /// `"wave"` for a version 0 entry with a `wave` child, `"mp4a size"` for a short one, and for an
@@ -262,7 +264,7 @@ impl CopiedTrack {
     /// `mdhd` timescale of 0, an `mvhd` timescale of 0 (with or without an edit list), a decode end
     /// past `u64` or a decode time below 0.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
-    /// `"mp4a"` for an entry that is not one whole box, `"smhd"` for an `smhd` that is not one
+    /// `"mp4a"` or `"apac"` for an entry that is not one whole box, `"smhd"` for an `smhd` that is not one
     /// whole box of 16 bytes, `"sbgp"` for an `sbgp` that is not one
     /// whole box of version 0 or 1 whose runs fit or that covers more samples than the track
     /// has. Those of [`Track::samples`] for the samples read; [`Error::Truncated`],
@@ -301,7 +303,8 @@ impl CopiedTrack {
         let [entry] = track.entries.as_slice() else {
             return Err(Error::Unsupported(many));
         };
-        if entry.kind.0 != *entry_kind {
+        let apac = audio && entry.kind.0 == *b"apac";
+        if entry.kind.0 != *entry_kind && !apac {
             return Err(Error::Unsupported(wrong));
         }
         if track.timescale == 0 {
@@ -338,7 +341,9 @@ impl CopiedTrack {
             return Err(BOX);
         }
         let mut entry = read_extent(&mut r, &budget, entry.range)?;
-        if audio {
+        if apac {
+            check_box(b"apac", &entry, "apac")?;
+        } else if audio {
             check_box(b"mp4a", &entry, "mp4a")?;
             entry = mp4a::written(&budget, entry)?;
         }
@@ -1318,7 +1323,7 @@ impl Audio<'_> {
     }
 }
 
-/// The writer of a fragmented MP4 file with one `av01` track and the `mp4a` tracks copied from
+/// The writer of a fragmented MP4 file with one `av01` track and the audio tracks copied from
 /// the source ([`CopiedTrack`]) (ISO/IEC 14496-12 8.8, AV1-ISOBMFF). Samples go into the open
 /// fragment ([`push`](Self::push)); [`cut`](Self::cut) writes it to the body sink as `moof` +
 /// `mdat`; [`finish`](Self::finish) writes the last one and returns the head: `ftyp`, `moov` and `sidx`. The file is the head, then the body. The

@@ -144,7 +144,7 @@
 //! `sidx`), and the file is the head, then the body. The track headers (`mvhd`, `tkhd`,
 //! `mdhd`, `hdlr`) are the source's ([`Movie::mvhd`], [`Track::mdhd`], ...), with the durations
 //! written anew. The memory is one fragment plus 8 bytes per fragment, charged to `max_alloc`.
-//! [`CopiedTrack::read`] takes an `mp4a` track of the source for the writer to copy next to the
+//! [`CopiedTrack::read`] takes an `mp4a` or `apac` track of the source for the writer to copy next to the
 //! video (entry, `hdlr`, `sgpd` byte for byte, a QuickTime `mp4a` entry written as version 0,
 //! `sbgp` cut per fragment, at most an empty edit and an offset edit);
 //! [`copy_edits`] gives the video edit list of a copy whose decode times are shifted.
