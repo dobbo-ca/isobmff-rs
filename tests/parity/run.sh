@@ -1,8 +1,8 @@
 #!/bin/sh
 # Parity gates of isobmff-rs (docs/parity.md). CI only, called by .github/ci/Dockerfile from the
-# repo root; the corpus is the BuildKit cache mount of fetch.sh at /data: the source variants that
+# repo root; the corpus is the /data of fetch.sh (bind mounted): the source variants that
 # /data.list (fetch.sh <list>, one "name<TAB>key" line per source) names, under /data/v/<key>/<name>.
-#   run.sh gather <dst>          seeds for the fuzz targets (data stage of the Dockerfile): the first
+#   run.sh gather <dst>          seeds for the fuzz targets (seeds stage of the Dockerfile): the first
 #                                65536 bytes of every corpus file, the MP4 files up to 1 MiB whole,
 #                                each named by its path with / replaced by __; fails when a source
 #                                of /data.list is missing or no seed was cut

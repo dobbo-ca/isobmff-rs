@@ -149,38 +149,42 @@ COPY tests/parity/c/avif_dump.c /c/avif_dump.c
 RUN gcc -O2 -std=gnu99 -Wall -c -o /tmp/avif_dump.o /c/avif_dump.c $(pkg-config --cflags libavif) \
     && gcc -o /usr/local/bin/avif-dump /tmp/avif_dump.o $(pkg-config --static --libs libavif) -lm
 
-# The public corpus (tests/parity/corpus.toml: blobless sparse checkouts at pinned commits) in a
-# cache mount, so a build downloads it once. sharing=locked: two builds never download at once.
-# Of the corpus itself, only the list of the source variants of this corpus.toml (fetch.sh:
-# v/<key>/<name>, written once, never changed) and the fuzz seeds cut from it (below) reach the
-# layer, so branches with different corpus.toml files share the cache
-# without seeing each other's files; the stages that read the corpus mount the same cache
-# and depend on this stage through that list. git-lfs is for the LFS sources.
-# A cache mount is not saved to the Actions cache, and each hosted job starts a new builder, so the
-# mount is empty there. CORPUS_RUN (the workflow run id) makes the fetch run again in each build,
-# so a fetch layer restored from the Actions cache never leaves the readers with an empty mount.
-# The fuzz seeds (/seeds, tests/parity/run.sh gather) are cut in the same RUN from the mount just
-# fetched and kept in the layer, not the mount, so a layer restored from the Actions cache still
-# has them; a missing source fails the build. The fuzz stage reads only /seeds, so fuzz.yml does
-# not set CORPUS_RUN.
-FROM debian:bookworm-slim AS data
+# The public corpus (tests/parity/corpus.toml: blobless sparse checkouts at pinned commits) is
+# fetched into the layer, so the Actions cache keeps it: the layer is keyed on corpus.toml and
+# fetch.sh and is fetched again only when one of them changes. The git directories (/data/src) are
+# removed in the same RUN; the files in /data/v are hardlinks and stay. The stages that read the
+# corpus bind mount /data of the stage, read only. git-lfs is for the LFS sources.
+FROM debian:bookworm-slim AS fetch-tools
 RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+FROM fetch-tools AS data
+COPY tests/parity/fetch.sh tests/parity/corpus.toml /parity/
+RUN sh /parity/fetch.sh /parity/corpus.toml /data /data.list && rm -rf /data/src && cat /data.list
+
+# The libheif and libavif sources only, the two that `run.sh ref` and `run.sh arm` read, so
+# x86-ref and parity-arm64 do not fetch the rest.
+FROM fetch-tools AS data-ref
+COPY tests/parity/fetch.sh tests/parity/corpus.toml /parity/
+RUN awk -v RS= -v ORS='\n\n' '/\nname = "lib(avif|heif)"/' /parity/corpus.toml > /parity/ref.toml \
+    && test "$(grep -c '^\[\[source\]\]' /parity/ref.toml)" = 2 \
+    && sh /parity/fetch.sh /parity/ref.toml /data /data.list && rm -rf /data/src && cat /data.list
+
+# The fuzz seeds (/seeds, tests/parity/run.sh gather); a missing source fails the build. The corpus
+# is removed in the same RUN, so only the seeds reach the layer and the fuzz build cache.
+FROM fetch-tools AS seeds
 COPY tests/parity/fetch.sh tests/parity/corpus.toml tests/parity/run.sh /parity/
-ARG CORPUS_RUN=0
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked \
-    echo "corpus run $CORPUS_RUN" && sh /parity/fetch.sh /parity/corpus.toml /data /data.list \
-    && cat /data.list \
-    && sh /parity/run.sh gather /seeds
+RUN sh /parity/fetch.sh /parity/corpus.toml /data /data.list && cat /data.list \
+    && sh /parity/run.sh gather /seeds && rm -rf /data
 
 # The reference trees of isobmff-rs on the libheif and libavif test data (x86_64, one thread):
 # what the aarch64 oracle must reproduce byte for byte.
 FROM src AS x86-ref
-COPY --from=data /data.list /data.list
+COPY --from=data-ref /data.list /data.list
 RUN --mount=type=cache,id=isobmff-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example oracle && cp target/release/examples/oracle /usr/local/bin/isobmff-oracle
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=data-ref,source=/data,target=/data \
     sh tests/parity/run.sh ref /ref
 
 # ffprobe (Debian bookworm ffmpeg, 5.1.x) and gawk, for gate 5 of tests/parity/run.sh: the MP4 tracks
@@ -209,7 +213,7 @@ COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=isobmff-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example oracle && cp target/release/examples/oracle /usr/local/bin/isobmff-oracle
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=data,source=/data,target=/data \
     mkdir -p /report && { sh tests/parity/run.sh full /report; echo $? > /report/status; }
 
 FROM scratch AS parity-report
@@ -235,7 +239,7 @@ COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=isobmff-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example oracle && cp target/release/examples/oracle /usr/local/bin/isobmff-oracle
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=data,source=/data,target=/data \
     mkdir -p /report && { sh tests/parity/transform.sh /report; echo $? > /report/status; }
 
 FROM scratch AS transform-report
@@ -262,7 +266,7 @@ COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=isobmff-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example avifw && cp target/release/examples/avifw /usr/local/bin/avifw
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=data,source=/data,target=/data \
     mkdir -p /report && { sh tests/parity/rewrap.sh /report; echo $? > /report/status; }
 
 FROM scratch AS rewrap-report
@@ -283,7 +287,7 @@ RUN --mount=type=cache,id=isobmff-rs-target-parity,sharing=locked,target=/src/ta
     && cp target/release/examples/fmp4w /usr/local/bin/fmp4w \
     && cp target/release/examples/rawbox /usr/local/bin/rawbox \
     && cp target/release/examples/oracle /usr/local/bin/isobmff-oracle
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=data,source=/data,target=/data \
     mkdir -p /report && { sh tests/parity/fmp4.sh /report; echo $? > /report/status; }
 
 FROM scratch AS fmp4-report
@@ -296,13 +300,13 @@ COPY --from=x86-ref /ref /
 # The oracle built natively for aarch64, run on the libheif and libavif test data, compared with
 # the x86_64 trees of `x86-ref-out`. The workflow passes them as the named build context `x86ref`.
 FROM native-arm64 AS parity-arm64
-COPY --from=data /data.list /data.list
+COPY --from=data-ref /data.list /data.list
 RUN --mount=type=cache,id=isobmff-rs-target-arm64,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --target aarch64-unknown-linux-gnu --example oracle \
     && cp target/aarch64-unknown-linux-gnu/release/examples/oracle /usr/local/bin/isobmff-oracle-arm64
 RUN --mount=type=bind,from=x86ref,target=/ref,rw \
-    --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+    --mount=type=bind,from=data-ref,source=/data,target=/data \
     sh tests/parity/run.sh arm /ref
 
 # Fuzzing (fuzz.yml): nightly and cargo-fuzz, with the targets built into the image. The workflow
@@ -313,11 +317,10 @@ RUN rustup toolchain install nightly --profile minimal \
 ENV CARGO_NET_OFFLINE=true
 
 # Seeds are the first 64 KiB of every corpus file, the MP4 files up to 1 MiB whole (tests/fuzz/seeds,
-# not kept in git), copied from the /seeds of the data layer, not read from the cache mount, which is
-# empty when the data layer comes from the Actions cache. Fuzz-grown files are added by fuzz.yml.
+# not kept in git), copied from the /seeds of the `seeds` stage. Fuzz-grown files are added by fuzz.yml.
 FROM fuzz-tools AS fuzz
 COPY . .
-COPY --from=data /seeds/ tests/fuzz/seeds/
+COPY --from=seeds /seeds/ tests/fuzz/seeds/
 RUN cargo +nightly fuzz build --fuzz-dir tests/fuzz
 
 # Benchmark (bench.yml): libheif and libavif (C oracles, bench mode) and examples/bench on the same
@@ -331,7 +334,7 @@ RUN --mount=type=cache,id=isobmff-rs-target-bench,sharing=locked,target=/src/tar
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example bench && cp target/release/examples/bench /usr/local/bin/isobmff-bench
 ARG BENCH_RUN=0
-RUN --mount=type=cache,id=isobmff-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=data,source=/data,target=/data \
     echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh /report; echo $? > /report/status; }
 
 FROM scratch AS bench-report

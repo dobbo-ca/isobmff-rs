@@ -6,10 +6,10 @@
 # selected by `include` minus `exclude` are there. <key> is the cksum of (repo, commit, lfs, include,
 # exclude), so every variant of a source has its own directory: a variant is written once and never
 # changed after its stamp <dir>/v/<key>/<name>.ok exists. Branches with different corpus.toml files
-# share the cache mount, and a build that reads one variant never sees another build rewrite it.
+# can share <dir>, and a build that reads one variant never sees another build rewrite it.
 # <list> gets one "name<TAB>key" line per source: the corpus of this corpus.toml (run.sh reads it).
 # A source whose stamp matches is not fetched again, so a second run is a no-op.
-# Run it inside a BuildKit cache mount, id=isobmff-rs-data, sharing=locked. Needs git, and git-lfs
+# The data stages of .github/ci/Dockerfile run it and keep <dir>/v in the layer. Needs git, and git-lfs
 # for the LFS sources. The sources are fetched one after the other with a pause and a retry with
 # backoff, so a run does not hit a rate limit of GitHub.
 set -eu

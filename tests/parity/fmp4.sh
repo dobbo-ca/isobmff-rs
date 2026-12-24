@@ -17,7 +17,7 @@
 #                            is summary.md and fmp4.diff; the caller writes `status` (0 only when
 #                            every gate passed)
 # Binaries on PATH: fmp4w (examples/fmp4w.rs), rawbox (examples/rawbox.rs), isobmff-oracle
-# (examples/oracle.rs), ffprobe, ffmpeg and gawk. The corpus is the BuildKit cache mount of fetch.sh at /data, as in run.sh.
+# (examples/oracle.rs), ffprobe, ffmpeg and gawk. The corpus is the /data of fetch.sh, as in run.sh.
 # Environment: FMP4_MIN_EQUAL (default 3): the least number of files whose decoded frames are
 # compared and equal, so a decoder that did not work fails the gate instead of passing it empty;
 # FMP4_MIN_AUDIO (default 1): the least number of rewraps whose audio packets are compared.

@@ -6,7 +6,7 @@
 #                                 the report is summary.md and transform.diff; the caller writes
 #                                 `status` (0 only when the gate passed)
 # Binaries on PATH: heif-transform-oracle (tests/parity/c/transform_oracle.c) and isobmff-oracle
-# (examples/oracle.rs). The corpus is the BuildKit cache mount of fetch.sh at /data, as in run.sh.
+# (examples/oracle.rs). The corpus is the /data of fetch.sh, as in run.sh.
 # Environment: TRANSFORM_MIN_CORPUS (default 550) and TRANSFORM_MIN_GENERATED (default 400): the least
 # number of corpus images and of generated images libheif decodes and isobmff-rs transforms, so a
 # decoder that did not work (for example no HEVC: the corpus contributes 0) fails the gate instead of

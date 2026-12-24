@@ -1,5 +1,5 @@
 name: bench
-on: { workflow_dispatch: {}, push: { branches: [main] } }
+on: { workflow_dispatch: {}, push: { branches: [main], paths: ['src/**', 'examples/**', 'tests/parity/**', 'tests/fuzz/Cargo.*', 'Cargo.*', 'rust-toolchain.toml', '.github/ci/**', '.dockerignore', '.github/workflows/bench.yml'] } }
 permissions:
   contents: read
 # A new run waits for the one before it; it never cancels it (a measurement).
@@ -30,7 +30,6 @@ jobs:
           outputs: type=local,dest=bench-out
           build-args: |
             BENCH_RUN=${{ github.run_id }}
-            CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha,scope=isobmff-rs-bench
           cache-to: type=gha,mode=max,scope=isobmff-rs-bench
       - if: always()

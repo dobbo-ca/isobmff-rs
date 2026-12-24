@@ -4,7 +4,7 @@
 # one container; summary.md has the median ns per open and walk by file size class and the ratio
 # isobmff-rs / C library (below 1 means isobmff-rs is faster). Information only, no gate: the
 # status is 0 unless a tool fails or no file was timed by all the tools of the first table.
-# The tools print TSV `name<TAB>ns`; the corpus is the cache mount of fetch.sh: the variants that
+# The tools print TSV `name<TAB>ns`; the corpus is the /data of fetch.sh: the variants that
 # /data.list names, under /data/v/<key>/<name> (tests/parity/run.sh, corpus). The
 # parser has no threads, so the 1-thread and default columns are expected to be equal.
 set -u

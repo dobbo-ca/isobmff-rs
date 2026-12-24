@@ -71,7 +71,7 @@ jobs:
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
-      # Seeds: the first 64 KiB of every corpus file (tests/fuzz/seeds, cut in the data layer of the
+      # Seeds: the first 64 KiB of every corpus file (tests/fuzz/seeds, cut in the `seeds` stage of the
       # image build; their count is printed here, as a cached build prints nothing) and the
       # fuzz-grown files; new inputs go to the first corpus dir.
       - run: |

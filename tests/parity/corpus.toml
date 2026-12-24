@@ -1,7 +1,7 @@
 # The public HEIF/AVIF sets of the parity gates (docs/design.md, "Oracles and parity"). Nothing of
 # it is committed to this repo. fetch.sh makes one blobless sparse git checkout per [[source]] at
-# the pinned `commit` (a SHA, checked after the fetch) into the BuildKit cache mount
-# id=isobmff-rs-data, and puts hardlinks of the checked-out files, which are the files selected by
+# the pinned `commit` (a SHA, checked after the fetch) into a layer of the CI image,
+# and puts hardlinks of the checked-out files, which are the files selected by
 # `include` minus `exclude`, under <dir>/x/<name>/<path in the repo>. `lfs = true` sources also run
 # `git lfs pull` for the included paths only.
 #
