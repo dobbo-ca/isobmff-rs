@@ -701,8 +701,8 @@ Spec of the oracle output: docs/parity.md. Summary:
   probe times); `tests/parity/ffprobe-tracks.sh` prints the same lines from the packets that ffprobe
   reads with `-ignore_editlist 1`, and `tests/parity/mp4cmp.awk` compares them field by field (docs/parity.md).
 - Corpus: tests/parity/corpus.toml (public samples at pinned commits, licences quoted). Nothing
-  of it is in this repo; tests/parity/fetch.sh fetches it into the BuildKit cache mount
-  `id=isobmff-rs-data`.
+  of it is in this repo; tests/parity/fetch.sh fetches it into a layer of the CI
+  image (the `data` stage of .github/ci/Dockerfile).
 
 ## Implementation notes (where the code settles what the sections above leave open)
 

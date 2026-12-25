@@ -2,7 +2,7 @@
 
 Public HEIF/AVIF and MP4/MOV samples at pinned commits, listed in `tests/parity/corpus.toml`. Nothing of it is
 stored in this repo: `tests/parity/fetch.sh` makes a blobless sparse checkout per source into the
-BuildKit cache mount `isobmff-rs-data`. About 634 HEIF and AVIF files; gate 4 fails below `PARITY_MIN_INPUTS`
+CI image layer (the `data` stage of `.github/ci/Dockerfile`). About 634 HEIF and AVIF files; gate 4 fails below `PARITY_MIN_INPUTS`
 (600). The MP4/MOV sources (named `mp4-*`, about 200 files, see below) are read by gate 5 only: it also reads
 every file above that has a `moov` (the animated AVIF files). `PARITY_MIN_MP4` (100) is a guess: set it from
 the first green run. Research of 2026-11-19 used the GitHub API only; the feature tags below come from each

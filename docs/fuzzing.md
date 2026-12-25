@@ -38,10 +38,9 @@ corpus is kept in the Actions cache.
 
 Seeds are the first 64 KiB of every parity corpus file (the MP4 files up to 1 MiB whole, as their `moov` is often
 past 64 KiB), plus `tests/data/fuzz-grown`, which fuzz.yml passes as a corpus dir. The seeds are cut
-(`tests/parity/run.sh gather`) in the RUN of the `data` stage of `.github/ci/Dockerfile` that fetches the
-corpus, into `/seeds` in the layer, and the `fuzz` stage copies them to `tests/fuzz/seeds`. The corpus cache
-mount is not saved to the Actions cache, so a fuzz job whose `data` layer comes from that cache finds the
-mount empty; the seeds in the layer do not depend on it. A source of `/data.list` that is missing fails
+(`tests/parity/run.sh gather`) in the RUN of the `seeds` stage of `.github/ci/Dockerfile`, which fetches the
+corpus and removes it again, so only `/seeds` stays in the layer; the `fuzz` stage copies them to
+`tests/fuzz/seeds`. A source of `/data.list` that is missing fails
 the build, and each fuzz job prints `corpus seeds <target>: N` before it starts.
 
 Fuzzing runs in CI only. Dispatch a 15-minute run per target:
