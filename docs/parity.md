@@ -310,7 +310,7 @@ per item, boxes, depth) that docs/limits.md cites, and the first 200 diff lines.
 
 ## Transforms (tests/parity/transform.sh)
 
-Oracle for `isobmff::apply_transforms` (`src/transform.rs`): libheif v1.23.7 at the same commit as above, built a second time in its own prefix (`c-oracle-tr` in `.github/ci/Dockerfile`) with libde265 and dav1d from Debian bookworm and the uncompressed codec. The no-codec libheif of the other gates is unchanged. It runs in the `parity` job of ci.yml as a second build (target `transform-report`, artifact `parity-transform`); like the other gates it does not run on pull requests.
+Oracle for `isobmff::apply_transforms` (`src/transform.rs`): libheif v1.23.7 at the same commit as above, built a second time in its own prefix (`c-oracle-tr` in `.github/ci/Dockerfile`) with libde265 and dav1d from Debian bookworm and the uncompressed codec. The no-codec libheif of the other gates is unchanged. It runs in the `parity` job of ci.yml as a second build (target `transform-report`, artifact `parity-transform`); like the other gates it runs on `/ci`.
 
 **Settings.** `heif-transform-oracle` (`tests/parity/c/transform_oracle.c`) decodes every top-level image, its auxiliary images (alpha, depth, gain map: whatever libheif lists with `heif_image_handle_get_list_of_auxiliary_image_IDs` and `..._depth_image_IDs`) with `colorspace` and `chroma` undefined, so libheif keeps the native planes, and `output_image_nclx_profile_passthrough = 1`, so it does not colour-convert. It decodes twice: with `ignore_transformations = 1` (raw) and with the transforms of the item (expected). The upsampling algorithm is not set: libheif converts to 4:4:4 with its own default options (bilinear) whatever the caller asks, and has no nearest-neighbour YCbCr to YCbCr conversion. Images above 64 Mpixel (`ispe`) are not decoded.
 
@@ -341,7 +341,7 @@ The `unci` encoding follows what libheif v1.23.7 reads: 8 and 16 bits fill their
 
 ## AVIF writer (tests/parity/rewrap.sh)
 
-Oracle for `isobmff::write_avif` (`src/write.rs`, docs/writer.md): libavif v1.4.2 at the same commit as above, built a third time in its own prefix (`c-oracle-dec` in `.github/ci/Dockerfile`) with dav1d from Debian bookworm, and a small C tool on top of it, `avif-dump` (`tests/parity/c/avif_dump.c`). The no-codec libavif of the other gates is unchanged. It runs in the `parity` job of ci.yml as a third build (target `rewrap-report`, artifact `parity-rewrap`); like the other gates it does not run on pull requests.
+Oracle for `isobmff::write_avif` (`src/write.rs`, docs/writer.md): libavif v1.4.2 at the same commit as above, built a third time in its own prefix (`c-oracle-dec` in `.github/ci/Dockerfile`) with dav1d from Debian bookworm, and a small C tool on top of it, `avif-dump` (`tests/parity/c/avif_dump.c`). The no-codec libavif of the other gates is unchanged. It runs in the `parity` job of ci.yml as a third build (target `rewrap-report`, artifact `parity-rewrap`); like the other gates it runs on `/ci`.
 
 **What it does.** For every `*.avif` of the libavif test data (the `libavif` source of corpus.toml):
 
@@ -362,7 +362,7 @@ Oracle for `isobmff::write_avif` (`src/write.rs`, docs/writer.md): libavif v1.4.
 
 ## Fragmented MP4 writer (tests/parity/fmp4.sh)
 
-Oracle for `isobmff::MovieWriter` (`src/movie_write.rs`, docs/fmp4-writer.md): the ffprobe and ffmpeg of the `parity-tools` stage (Debian bookworm ffmpeg 5.1, the same as gate 5; no new tool). It runs in the `parity` job of ci.yml as a fourth build (target `fmp4-report`, artifact `parity-fmp4`); like the other gates it does not run on pull requests.
+Oracle for `isobmff::MovieWriter` (`src/movie_write.rs`, docs/fmp4-writer.md): the ffprobe and ffmpeg of the `parity-tools` stage (Debian bookworm ffmpeg 5.1, the same as gate 5; no new tool). It runs in the `parity` job of ci.yml as a fourth build (target `fmp4-report`, artifact `parity-fmp4`); like the other gates it runs on `/ci`.
 
 **Mixed inputs.** The corpus has no `av01` MP4 with audio (the `av01` MP4 files are link-u `star.mp4` and mp4parse-rust `tiny_av1.mp4`, both without a `soun` track; FFC has no AV1 MP4). So before the loop, each corpus `.mp4` whose streams ffprobe lists as `av1` is muxed with the first AAC track of a corpus `.mp4` (`ffmpeg -map 0:v:0 -map 1:a:0 -c copy -shortest`, stream copy, no encoder) into `mix__<name>`, and these files go through the same steps. ffmpeg's mov muxer writes the AAC edit list and the `roll` `sgpd`/`sbgp`, so the audio copy path (entry, sample groups, per-`traf` `sbgp`, offset edit, durations) is compared.
 
