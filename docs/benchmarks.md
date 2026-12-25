@@ -2,7 +2,7 @@
 
 There is no speed bar: the numbers are information only and never fail a job.
 
-`.github/workflows/bench.yml` (`workflow_dispatch` and push to `main`, not required) builds the CI
+`.github/workflows/bench.yml` (`workflow_dispatch`, and a push to `main` that changes code or its build; not required) builds the CI
 image and runs `tests/parity/bench.sh` in one container. libheif (`heif-oracle --bench`), libavif
 (`avif-oracle --bench`) and isobmff-rs (`isobmff-bench`, 1 thread and default threads) each open
 the whole parity corpus 20 times (`ITERS`). Same machine, same files, so the ratio is meaningful.
