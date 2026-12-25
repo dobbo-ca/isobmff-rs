@@ -11,7 +11,7 @@ this page in the same PR.
 
 ## Rules
 
-- Package `isobmff`, edition 2024, toolchain 1.99.1, `Cargo.lock` committed, no dependencies.
+- Package `isobmff`, edition 2024, toolchain 1.101.0, `Cargo.lock` committed, no dependencies.
 - `#![forbid(unsafe_code)]`. A container parser has no SIMD kernel and no hot loop that needs
   `unsafe` (docs/safety.md says so). So there is no `ISOBMFF_SIMD` variable and no tier tests.
 - Non-test code denies `clippy::unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`,
