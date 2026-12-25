@@ -5,6 +5,7 @@
 //! applies in) and [`transformed_size`] gives the size without planes. Pure safe Rust, serial,
 //! bounded by [`Limits`] and the cancel flag. See `docs/transforms.md`.
 
+use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use crate::budget::Budget;
@@ -13,6 +14,10 @@ use crate::{Axis, Error, Limit, Limits, Rect, Transform};
 /// The side of a rotation tile. A 90 degree rotation reads and writes in tiles of this many
 /// samples square, so a large image does not stride over the whole plane for every sample.
 const TILE: usize = 64;
+
+/// The side of a block that a rotation moves at once: 8 contiguous samples are read and written
+/// with one bounds check.
+const BLOCK: usize = 8;
 
 const PLANES: Error = Error::Malformed("planes");
 const ALLOC: Error = Error::LimitExceeded(Limit::Alloc);
@@ -339,8 +344,8 @@ struct Geo {
 
 /// Rotates one plane in tiles. The output is `sh` wide and `lw` high. For 90 degrees output row
 /// `lw - 1 - c` is input column `c`, top to bottom; for 270 degrees output row `c` is input
-/// column `c`, bottom to top. Each output row segment is written contiguously while the input
-/// column is read with a stride; a tile keeps those reads in cache for the next `TILE` columns.
+/// column `c`, bottom to top. The whole blocks go through [`rotate_blocks`]; the strips right of
+/// and below them, and a widened (`rep`) plane, go sample by sample.
 fn rotate_plane<T: Copy + Default>(src: &[T], g: Geo, b: &Budget<'_>) -> Result<Vec<T>, Error> {
     if g.sw == 0 || g.sh == 0 {
         return Err(PLANES);
@@ -348,13 +353,83 @@ fn rotate_plane<T: Copy + Default>(src: &[T], g: Geo, b: &Budget<'_>) -> Result<
     let n = g.lw.checked_mul(g.sh).ok_or(ALLOC)?;
     let mut dst = b.vec::<T>(n)?;
     dst.resize(n, T::default());
-    let mut r0 = 0usize;
-    while r0 < g.sh {
-        let r1 = r0.saturating_add(TILE).min(g.sh);
-        let mut c0 = 0usize;
-        while c0 < g.lw {
+    let (br, bc) = if g.rep {
+        (0, 0)
+    } else {
+        (g.sh & !(BLOCK - 1), g.lw & !(BLOCK - 1))
+    };
+    rotate_blocks(src, &mut dst, g, br, bc, b)?;
+    rotate_samples(src, &mut dst, g, 0..br, bc..g.lw, b)?;
+    rotate_samples(src, &mut dst, g, br..g.sh, 0..g.lw, b)?;
+    Ok(dst)
+}
+
+/// Rotates input rows `0..br` and columns `0..bc`, both multiples of [`BLOCK`], a block at a
+/// time: its rows are read as arrays and each output row segment is written as one array. A tile
+/// keeps the reads in cache.
+fn rotate_blocks<T: Copy + Default>(
+    src: &[T],
+    dst: &mut [T],
+    g: Geo,
+    br: usize,
+    bc: usize,
+    b: &Budget<'_>,
+) -> Result<(), Error> {
+    for r0 in (0..br).step_by(TILE) {
+        for c0 in (0..bc).step_by(TILE) {
             b.check_cancel()?;
-            let c1 = c0.saturating_add(TILE).min(g.lw);
+            for r in (r0..r0.saturating_add(TILE).min(br)).step_by(BLOCK) {
+                for c in (c0..c0.saturating_add(TILE).min(bc)).step_by(BLOCK) {
+                    let mut block = [[T::default(); BLOCK]; BLOCK];
+                    for (i, row) in block.iter_mut().enumerate() {
+                        let at = r.saturating_add(i).saturating_mul(g.sw).saturating_add(c);
+                        *row = *src.get(at..).and_then(<[T]>::first_chunk).ok_or(PLANES)?;
+                    }
+                    // For 270 degrees the input rows go bottom to top.
+                    if !g.ccw90 {
+                        block.reverse();
+                    }
+                    for j in 0..BLOCK {
+                        // The output row of input column `c + j`, and where the block lands in it.
+                        let col = c.saturating_add(j);
+                        let (oy, ox) = if g.ccw90 {
+                            (g.lw.saturating_sub(1).saturating_sub(col), r)
+                        } else {
+                            (col, g.sh.saturating_sub(r).saturating_sub(BLOCK))
+                        };
+                        let at = oy.saturating_mul(g.sh).saturating_add(ox);
+                        let seg: &mut [T; BLOCK] = dst
+                            .get_mut(at..)
+                            .and_then(<[T]>::first_chunk_mut)
+                            .ok_or(PLANES)?;
+                        for (d, row) in seg.iter_mut().zip(&block) {
+                            *d = row.get(j).copied().unwrap_or_default();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rotates input rows `rows` and logical columns `cols` in tiles, one sample at a time. Each
+/// output row segment is written contiguously while the input column is read with a stride.
+fn rotate_samples<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    g: Geo,
+    rows: Range<usize>,
+    cols: Range<usize>,
+    b: &Budget<'_>,
+) -> Result<(), Error> {
+    let mut r0 = rows.start;
+    while r0 < rows.end {
+        let r1 = r0.saturating_add(TILE).min(rows.end);
+        let mut c0 = cols.start;
+        while c0 < cols.end {
+            b.check_cancel()?;
+            let c1 = c0.saturating_add(TILE).min(cols.end);
             for c in c0..c1 {
                 let sc = if g.rep { c / 2 } else { c };
                 let (oy, a, z) = if g.ccw90 {
@@ -386,7 +461,7 @@ fn rotate_plane<T: Copy + Default>(src: &[T], g: Geo, b: &Budget<'_>) -> Result<
         }
         r0 = r1;
     }
-    Ok(dst)
+    Ok(())
 }
 
 /// Mirrors every plane in place.
