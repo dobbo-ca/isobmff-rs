@@ -8,7 +8,10 @@ FROM rust:1.99.1-bookworm AS toolchain
 ARG TARGETARCH
 # On x86_64, gcc-aarch64-linux-gnu is the linker of `cargo build --target aarch64-unknown-linux-gnu`
 # (the aarch64 lint and link check in `ci`). On arm64 that target is the host: no cross toolchain.
-RUN rustup component add rustfmt clippy && rustup target add aarch64-unknown-linux-gnu \
+# No rust:1.101.0-bookworm image is published yet, so rustup installs 1.101.0 (the channel of
+# rust-toolchain.toml) into the 1.99.1 image and makes it the default.
+RUN rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy \
+    && rustup default 1.101.0 && rustup target add aarch64-unknown-linux-gnu \
     && if [ "$TARGETARCH" = amd64 ]; then \
          apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
          && rm -rf /var/lib/apt/lists/* \
