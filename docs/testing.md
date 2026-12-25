@@ -31,9 +31,11 @@ mutations, `--read`, a minimum count of files with a video track: `PARITY_MIN_MP
 
 ## CI jobs (`.github/workflows/ci.yml`)
 
-- `test`: fmt, clippy `-D warnings`, `cargo test`. Runs on pull requests; the required check.
+A `/ci` comment on a PR runs these jobs and Semgrep (`pr.yml`) and reports the `ci` status; `workflow_dispatch` runs `ci.yml` by hand. A push to main runs no tests.
+
+- `test`: fmt, clippy `-D warnings`, `cargo test`.
 - `arm64`: `cargo test --lib` on a native arm64 runner (`ubuntu-24.04-arm`). No SIMD, so it checks arithmetic on a second target.
 - `parity`, `parity-arm64`: the oracle gates.
-- `fuzz` (`fuzz.yml`): weekly (Monday 12:23 UTC) and on dispatch. `bench` (`bench.yml`): on dispatch, and on a push to main that changes code or its build. Both are information only.
+- `fuzz` (`fuzz.yml`): weekly (Monday 12:23 UTC) and on dispatch. `bench` (`bench.yml`): on dispatch. Both are information only.
 
-The crate is done when `arm64`, `parity` and `parity-arm64` are green on `main`.
+The crate is done when `arm64`, `parity` and `parity-arm64` are green.

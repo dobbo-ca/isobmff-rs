@@ -1,7 +1,7 @@
+# PR CI runs from a /ci comment (pr.yml); workflow_dispatch runs it by hand. A push to main only
+# warms the cache (ci-cache.yml).
 name: ci
 on:
-  pull_request: {}
-  push: { branches: [main] }
   workflow_dispatch: {}
   # /ci (pr.yml).
   workflow_call:
@@ -19,9 +19,8 @@ jobs:
   # The checks run inside .github/ci/Dockerfile, built with docker buildx on GitHub-hosted runners:
   # ubuntu-24.04 for x86_64 and ubuntu-24.04-arm (native, no emulator) for the arm64 jobs. The
   # crate has no dependencies and no private git deps, so no job needs a token. The layers are
-  # saved to the Actions cache (one scope per job).
-  # A PR needs only `test`; arm64, parity, parity-ref and parity-arm64 run on main and on
-  # workflow_dispatch.
+  # saved to the Actions cache (one scope per job) by workflow_dispatch runs; a /ci run only reads
+  # them, and the warm scopes that ci-cache.yml saves.
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -41,14 +40,14 @@ jobs:
           target: ci
           push: false
           outputs: type=cacheonly
-          cache-from: type=gha,scope=isobmff-rs-test
-          # Only main and dispatch runs export (/ci runs get a read-only cache): a PR's cache is scoped to its ref, so no other PR
-          # could read it, and the export takes about two minutes.
-          cache-to: ${{ !inputs.ref && github.event_name != 'pull_request' && 'type=gha,mode=max,scope=isobmff-rs-test' || '' }}
+          cache-from: |
+            type=gha,scope=isobmff-rs-test
+            type=gha,scope=isobmff-rs-warm
+          # Only dispatch runs export: /ci runs (inputs.ref) get a read-only cache.
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-test' || '' }}
 
   # The library tests on a native aarch64 runner (the parser is portable: one run is enough).
   arm64:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -67,14 +66,15 @@ jobs:
           target: arm64
           push: false
           outputs: type=cacheonly
-          cache-from: type=gha,scope=isobmff-rs-arm64
+          cache-from: |
+            type=gha,scope=isobmff-rs-arm64
+            type=gha,scope=isobmff-rs-warm-arm64
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-arm64' || '' }}
 
   # libheif and libavif (C oracles) and examples/oracle.rs read the same inputs; the output trees
   # must be equal (tests/parity/run.sh). The stage never fails on a diff: the report is the build
   # output, and the last step fails on its status file.
   parity:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
@@ -93,7 +93,9 @@ jobs:
           target: parity-report
           push: false
           outputs: type=local,dest=parity-out
-          cache-from: type=gha,scope=isobmff-rs-parity
+          cache-from: |
+            type=gha,scope=isobmff-rs-parity
+            type=gha,scope=isobmff-rs-warm
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-parity' || '' }}
       - if: always()
         run: '[ ! -f parity-out/summary.md ] || cat parity-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
@@ -115,7 +117,9 @@ jobs:
           target: transform-report
           push: false
           outputs: type=local,dest=transform-out
-          cache-from: type=gha,scope=isobmff-rs-transform
+          cache-from: |
+            type=gha,scope=isobmff-rs-transform
+            type=gha,scope=isobmff-rs-warm
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-transform' || '' }}
       - if: always()
         run: '[ ! -f transform-out/summary.md ] || cat transform-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
@@ -138,7 +142,9 @@ jobs:
           target: rewrap-report
           push: false
           outputs: type=local,dest=rewrap-out
-          cache-from: type=gha,scope=isobmff-rs-rewrap
+          cache-from: |
+            type=gha,scope=isobmff-rs-rewrap
+            type=gha,scope=isobmff-rs-warm
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-rewrap' || '' }}
       - if: always()
         run: '[ ! -f rewrap-out/summary.md ] || cat rewrap-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
@@ -161,7 +167,9 @@ jobs:
           target: fmp4-report
           push: false
           outputs: type=local,dest=fmp4-out
-          cache-from: type=gha,scope=isobmff-rs-fmp4
+          cache-from: |
+            type=gha,scope=isobmff-rs-fmp4
+            type=gha,scope=isobmff-rs-warm
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-fmp4' || '' }}
       - if: always()
         run: '[ ! -f fmp4-out/summary.md ] || cat fmp4-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
@@ -176,7 +184,6 @@ jobs:
 
   # The x86_64 reference trees of the oracle on the libheif and libavif test data, for parity-arm64.
   parity-ref:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -195,7 +202,9 @@ jobs:
           target: x86-ref-out
           push: false
           outputs: type=local,dest=parity-ref
-          cache-from: type=gha,scope=isobmff-rs-parity-ref
+          cache-from: |
+            type=gha,scope=isobmff-rs-parity-ref
+            type=gha,scope=isobmff-rs-warm
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-parity-ref' || '' }}
       # A tar file: upload-artifact refuses file names with some characters (such as `:`).
       - run: tar -C parity-ref -cf parity-ref.tar .
@@ -208,7 +217,6 @@ jobs:
   # The oracle built natively on an aarch64 runner, run on the libheif and libavif test data,
   # compared with the x86_64 trees of parity-ref.
   parity-arm64:
-    if: github.event_name != 'pull_request'
     needs: parity-ref
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
@@ -234,5 +242,7 @@ jobs:
           build-contexts: x86ref=${{ runner.temp }}/x86ref
           push: false
           outputs: type=cacheonly
-          cache-from: type=gha,scope=isobmff-rs-parity-arm64
+          cache-from: |
+            type=gha,scope=isobmff-rs-parity-arm64
+            type=gha,scope=isobmff-rs-warm-arm64
           cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=isobmff-rs-parity-arm64' || '' }}

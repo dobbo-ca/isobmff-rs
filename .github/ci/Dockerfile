@@ -339,3 +339,18 @@ RUN --mount=type=bind,from=data,source=/data,target=/data \
 
 FROM scratch AS bench-report
 COPY --from=bench /report /
+
+# Cache warm-up (ci-cache.yml): the tools, C oracles and corpus that the checks start from. No
+# check stage runs. The COPY lines only make BuildKit build those stages.
+FROM toolchain AS warm
+COPY --from=c-oracle /usr/local/bin/heif-oracle /usr/local/bin/avif-oracle /warm/
+COPY --from=c-oracle-tr /usr/local/bin/heif-transform-oracle /warm/
+COPY --from=c-oracle-dec /usr/local/bin/avif-dump /warm/
+COPY --from=data /data.list /warm/data.list
+COPY --from=data-ref /data.list /warm/data-ref.list
+COPY --from=parity-tools /etc/debian_version /warm/parity-tools
+COPY --from=transform-tools /etc/debian_version /warm/transform-tools
+COPY --from=rewrap-tools /etc/debian_version /warm/rewrap-tools
+
+FROM toolchain AS warm-arm64
+COPY --from=data-ref /data.list /warm/data-ref.list
