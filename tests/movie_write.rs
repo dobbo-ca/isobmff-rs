@@ -5,6 +5,7 @@ mod common;
 
 use std::io::{self, Cursor, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use common::*;
 use isobmff::{
@@ -3033,4 +3034,191 @@ fn check_apac_copy(apac_first: bool) {
     let roll = roll_sgpd();
     let sgpd = |(k, e): &(isobmff::FourCc, Extent)| k.0 == *b"sgpd" && bytes(&f, *e) == &roll[..];
     assert!(m.tracks[apac].other_boxes.iter().any(sgpd));
+}
+
+// ---- copied tracks: nothing wrong is written with `Ok` ----
+
+/// A copied box whose size field is 0 (to the end of its parent, where the source has it last)
+/// gets its real size or is refused: the copy puts boxes after it.
+fn size_0_copy_reads_back(source: &[u8]) {
+    assert_eq!(parse(source).tracks[0].sample_count, 6);
+    if copy_track(source, 0).is_err() {
+        return;
+    }
+    let (f, _) = aac_copy(source);
+    let c = AtomicBool::new(false);
+    let m = parse_movie(&f, &Limits::default(), &c);
+    assert_eq!(m.map(|m| m.tracks.len()), Ok(2));
+}
+
+#[test]
+fn copied_hdlr_of_size_0() {
+    let mut h = hdlr(b"soun");
+    h[..4].fill(0);
+    let tables = [
+        stsd_of(&[mp4a()]),
+        stts(&[(6, 1024)]),
+        stsc(&[(1, 6, 1)]),
+        stsz(&AUDIO_SIZES),
+        stco(&[MDAT0]),
+    ];
+    let minf = bx(b"minf", &bx(b"stbl", &tables.concat()));
+    let mdia = bx(b"mdia", &cat(&[&mdhd(48000, 0), &minf, &h]));
+    let trak = bx(b"trak", &cat(&[&tkhd(2, 0, 0, IDENTITY), &mdia]));
+    size_0_copy_reads_back(&mp4(&moov(&[trak], &[]), 64));
+}
+
+#[test]
+fn copied_media_header_of_size_0() {
+    for (handler, entry, mut mhd) in [
+        (b"meta", mebx_entry(), fbx(b"nmhd", 0, 0, &[])),
+        (b"tmcd", tmcd_entry(), gmhd_box(true)),
+    ] {
+        mhd[..4].fill(0);
+        let stsd = stsd_of(&[entry]);
+        size_0_copy_reads_back(&other_source(2, handler, stsd, &[], &[mhd], None));
+    }
+}
+
+/// `baseMediaDecodeTime` of the second of two three-sample fragments (1000 ticks a sample) that
+/// leaves a gap or overlaps the first: the copy keeps the decode times, or the track is refused.
+#[test]
+fn copied_decode_times_with_a_gap() {
+    for second in [3_000, 482_000, 2_000] {
+        let mut t = Trak::video(2, &[]);
+        t.handler = *b"soun";
+        t.timescale = 48000;
+        t.stbl = vec![
+            stsd_of(&[mp4a()]),
+            stts(&[]),
+            stsc(&[]),
+            stsz(&[]),
+            stco(&[]),
+        ];
+        let frag = |dts: u64| {
+            let m = |data: u32| {
+                moof(&[traf(&[
+                    tfhd(2, 0x2_0000, &[]),
+                    tfdt(1, dts),
+                    trun(0, 1, 3, &[data], &[]),
+                ])])
+            };
+            let data = m(0).len() as u32 + 8;
+            cat(&[&m(data), &bx(b"mdat", &[7; 30])])
+        };
+        let source = cat(&[
+            &bx(b"ftyp", b"isom\0\0\0\0isom"),
+            &moov(&[t.build()], &[bx(b"mvex", &trex(2, 1, 1000, 10, 0))]),
+            &frag(0),
+            &frag(second),
+        ]);
+        let dts = |f: &[u8], t: &isobmff::Track| -> Vec<i64> {
+            samples_of(f, t).iter().map(|s| s.dts).collect()
+        };
+        let want = dts(&source, &parse(&source).tracks[0]);
+        assert_eq!(want[3], second as i64);
+        if second != 3_000 && copy_track(&source, 0).is_err() {
+            continue;
+        }
+        let (f, _) = aac_copy(&source);
+        assert_eq!(dts(&f, &parse(&f).tracks[1]), want);
+    }
+}
+
+/// The copy's `dref` has one entry, so a copied sample entry that used the second of the source's
+/// must use the first.
+#[test]
+fn copied_entry_uses_the_written_dref() {
+    let url = fbx(b"url ", 0, 1, &[]);
+    let dref = fbx(b"dref", 0, 0, &cat(&[&words(&[2]), &url, &url]));
+    let dinf = bx(b"dinf", &dref);
+    let nmhd = fbx(b"nmhd", 0, 0, &[]);
+    for (handler, mut entry, minf) in [
+        (b"soun", mp4a(), vec![dinf.clone()]),
+        (b"meta", mebx_entry(), vec![nmhd, dinf]),
+    ] {
+        entry[15] = 2;
+        let source = other_source(2, handler, stsd_of(&[entry]), &[], &minf, None);
+        assert_eq!(parse(&source).tracks[0].entries[0].data_reference_index, 2);
+        let (f, _) = aac_copy(&source);
+        let got = parse(&f).tracks[1].entries[0].data_reference_index;
+        assert_eq!(got, 1, "{}", String::from_utf8_lossy(handler));
+    }
+}
+
+/// A million empty `sbgp` runs after the last sample of the group are not read again per `cut`:
+/// well under a second for all cuts, also in a debug build.
+#[test]
+fn empty_sbgp_runs_are_read_once() {
+    let mut runs = vec![(0, 0); 1_000_000];
+    runs[0] = (1, 1);
+    let source = audio_source(
+        2,
+        b"soun",
+        stsd_of(&[mp4a()]),
+        &[roll_sgpd(), sbgp_box(&runs)],
+        None,
+    );
+    let audio = [copy_track(&source, 0).unwrap()];
+    let s = src(1000, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &audio;
+    let c = AtomicBool::new(false);
+    let mut w = MovieWriter::new(io::sink(), &sp, &Limits::default(), &c).unwrap();
+    let t = Instant::now();
+    for k in 1..=2_000 {
+        w.push(1, ws(20, KEY), &[1]).unwrap();
+        w.push(2, ws(20, 0), &[1]).unwrap();
+        w.cut().unwrap();
+        let took = t.elapsed();
+        assert!(took < Duration::from_secs(1), "{k} cuts took {took:?}");
+    }
+}
+
+/// 20 000 copied tracks: `new`, and one sample pushed to each, both well under a second, also in a
+/// debug build.
+#[test]
+fn many_copied_tracks() {
+    const N: u32 = 20_000;
+    let traks: Vec<Vec<u8>> = (2..N + 2)
+        .map(|id| {
+            let mut t = Trak::video(id, &[]);
+            t.handler = *b"soun";
+            t.stbl = vec![
+                stsd_of(&[mp4a()]),
+                stts(&[(1, 1)]),
+                stsc(&[(1, 1, 1)]),
+                stsz(&[1]),
+                stco(&[MDAT0]),
+            ];
+            t.build()
+        })
+        .collect();
+    let source = mp4(&moov(&traks, &[]), 64);
+    let m = parse(&source);
+    let (l, c) = (Limits::default(), AtomicBool::new(false));
+    let audio: Vec<CopiedTrack> = m
+        .tracks
+        .iter()
+        .map(|t| CopiedTrack::read(&m, t, Cursor::new(&source), &l, &c).unwrap())
+        .collect();
+    let s = src(1000, 600);
+    let mut sp = spec(&s, &[], 0);
+    sp.audio = &audio;
+    let mut slow = Vec::new();
+    let t = Instant::now();
+    let mut w = MovieWriter::new(io::sink(), &sp, &l, &c).unwrap();
+    if t.elapsed() >= Duration::from_secs(1) {
+        slow.push(format!("new: {:?}", t.elapsed()));
+    }
+    w.push(1, ws(20, KEY), &[1]).unwrap();
+    let t = Instant::now();
+    for id in 2..N + 2 {
+        w.push(id, ws(1, 0), &[1]).unwrap();
+        if t.elapsed() >= Duration::from_secs(1) {
+            slow.push(format!("{} pushes: {:?}", id - 1, t.elapsed()));
+            break;
+        }
+    }
+    assert!(slow.is_empty(), "{slow:?}");
 }

@@ -154,6 +154,14 @@ pub struct Heif {
     /// (entity id, `groups` position, first position in the group) of every `altr` group,
     /// sorted, one entry per (entity, group).
     altr: Vec<(u32, u32, u32)>,
+    // The three below are found once at parse time: an item or property that many images share
+    // is not read again for each of them.
+    /// The `ipma` indexes of the `rref` properties that list an unsupported type, sorted.
+    bad_rref: Vec<usize>,
+    /// (`tmap` id, base, gain map) of every `tmap` item with two `dimg` inputs, sorted.
+    tmap_inputs: Vec<(u32, u32, u32)>,
+    /// (item id, its XMP items) of every Apple gain map image that has some, sorted.
+    apple_xmp: Vec<(u32, Vec<u32>)>,
 }
 
 /// The `max_alloc` a parse kept. Not part of the value: two parses of one file with different
@@ -588,8 +596,7 @@ pub(crate) fn build<F: Fetch>(
     // Sorted by (entity, group, position): dedup keeps the first position of each pair.
     altr.sort_unstable();
     altr.dedup_by_key(|a| (a.0, a.1));
-    let alloc = budget.used();
-    Ok(Heif {
+    let mut heif = Heif {
         ftyp,
         primary,
         items,
@@ -603,7 +610,7 @@ pub(crate) fn build<F: Fetch>(
         stats: Stats {
             boxes: ctx.boxes.get(),
             max_depth: ctx.max_depth.get(),
-            alloc,
+            alloc: 0,
         },
         max_pixels: ctx.limits.max_pixels,
         max_alloc: AllocCap(ctx.limits.max_alloc),
@@ -611,7 +618,13 @@ pub(crate) fn build<F: Fetch>(
         fwd,
         rev,
         altr,
-    })
+        bad_rref: Vec::new(),
+        tmap_inputs: Vec::new(),
+        apple_xmp: Vec::new(),
+    };
+    heif.index_shared(budget)?;
+    heif.stats.alloc = budget.used();
+    Ok(heif)
 }
 
 impl Heif {
@@ -620,6 +633,63 @@ impl Heif {
         let start = usize::try_from(extent.offset).ok()?;
         let end = usize::try_from(extent.end()?).ok()?;
         data.get(start..end)
+    }
+
+    /// Fills `bad_rref`, `tmap_inputs` and `apple_xmp`, charged to the parse budget.
+    fn index_shared(&mut self, budget: &Budget<'_>) -> Result<(), Error> {
+        let bad = || {
+            (1..)
+                .zip(&self.properties)
+                .filter(|(_, p)| match &p.value {
+                    PropValue::Rref { types } => types.iter().any(|t| !RREF_TYPES.contains(&&t.0)),
+                    _ => false,
+                })
+                .map(|(i, _)| i)
+        };
+        let mut bad_rref = budget.vec::<usize>(bad().count())?;
+        bad_rref.extend(bad());
+
+        // `index` is sorted by id, so the two lists below are too.
+        let by_id = || {
+            self.index
+                .iter()
+                .filter_map(|e| self.items.get(usize::try_from(e.1).ok()?))
+        };
+        let pairs = || {
+            by_id().filter_map(|item| {
+                if !matches!(item.derived, Some(Ok(Derived::Tmap(_)))) {
+                    return None;
+                }
+                let mut ids = self
+                    .refs_from(item.id)
+                    .filter(|r| r.kind.0 == *b"dimg")
+                    .flat_map(|r| r.to.iter().copied());
+                match (ids.next(), ids.next(), ids.next()) {
+                    (Some(base), Some(gm), None) => Some((item.id, base, gm)),
+                    _ => None,
+                }
+            })
+        };
+        let mut tmap_inputs = budget.vec::<(u32, u32, u32)>(pairs().count())?;
+        tmap_inputs.extend(pairs());
+
+        let apple =
+            || by_id().filter(|it| self.aux_c(it).is_some_and(|(t, _)| &*t == APPLE_GAIN_MAP));
+        let mut apple_xmp = budget.vec::<(u32, Vec<u32>)>(apple().count())?;
+        let is_xmp = |it: &Item| it.item_type.0 == *b"mime" && it.content_type == XMP_TYPE;
+        for item in apple() {
+            budget.check_cancel()?;
+            let mut xmp = self.sources(item.id, b"cdsc", is_xmp, budget)?;
+            if !xmp.is_empty() {
+                xmp.sort_unstable();
+                apple_xmp.push((item.id, xmp));
+            }
+        }
+
+        self.bad_rref = bad_rref;
+        self.tmap_inputs = tmap_inputs;
+        self.apple_xmp = apple_xmp;
+        Ok(())
     }
 
     /// The item with this id.
@@ -799,11 +869,8 @@ impl Heif {
             let Some(Ok(Derived::Tmap(metadata))) = &item.derived else {
                 continue;
             };
-            let mut ids = self
-                .refs_from(t)
-                .filter(|r| r.kind.0 == *b"dimg")
-                .flat_map(|r| r.to.iter().copied());
-            if let (Some(base), Some(gm), None) = (ids.next(), ids.next(), ids.next())
+            if let Ok(i) = self.tmap_inputs.binary_search_by_key(&t, |p| p.0)
+                && let Some(&(_, base, gm)) = self.tmap_inputs.get(i)
                 && base == id
             {
                 cands.push((t, gm, *metadata));
@@ -833,12 +900,18 @@ impl Heif {
         let Some(a) = aux.iter().find(|a| &*a.aux_type == APPLE_GAIN_MAP) else {
             return Ok(None);
         };
+        let found = self.apple_xmp.binary_search_by_key(&a.id, |e| e.0).ok();
+        let list = found
+            .and_then(|i| self.apple_xmp.get(i))
+            .map_or(&[][..], |e| &e.1);
+        let mut xmp = budget.vec::<u32>(list.len())?;
+        xmp.extend_from_slice(list);
         Ok(Some(GainMap {
             image: a.id,
             tmap: None,
             metadata: None,
             source: GainMapSource::Apple,
-            xmp: self.linked_metadata(a.id, budget)?.1,
+            xmp,
         }))
     }
 
@@ -998,8 +1071,9 @@ impl Heif {
                 // (box.h:1402,1429,1452; context.cc:740-753).
                 PropValue::Invalid if matches!(&p.kind.0, b"pixi" | b"pasp" | b"lsel") => {}
                 PropValue::Invalid => return Err(Error::Malformed(kind_name(p.kind))),
-                PropValue::Rref { types } => {
-                    if types.iter().any(|t| !RREF_TYPES.contains(&&t.0)) {
+                PropValue::Rref { .. } => {
+                    let index = usize::from(a.index);
+                    if self.bad_rref.binary_search(&index).is_ok() {
                         return Err(Error::Unsupported("rref"));
                     }
                 }
