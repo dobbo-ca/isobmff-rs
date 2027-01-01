@@ -318,7 +318,7 @@ It accepts only what has been checked to play, and QuickTime `mp4a` entries (bel
 | `sgpd` or `sbgp` in a `traf` of the source | `Unsupported("fragment sample groups")` |
 | an `sbgp` `group_description_index` above 0xFFFF (legal in `stbl`, read as fragment-local in a `traf`) | `Unsupported("group index")` |
 | an edit list other than none, `[edit]` or `[empty, edit]` at rate 1 with a last `media_time` of 0 or more; an edit longer than its media (rule above) | `Unsupported("edit list")` |
-| an `mdhd` timescale of 0; an `mvhd` timescale of 0 (with or without an edit list); a decode time below 0; a decode end past `u64`; a sum of edit lengths past `u64` (at `finish`) | `Unsupported("timing")` |
+| an `mdhd` timescale of 0; an `mvhd` timescale of 0 (with or without an edit list); a decode time below 0; a gap or overlap in the decode times (a `tfdt` that is not the end of the sample before it); a decode end past `u64`; a sum of edit lengths past `u64` (at `finish`) | `Unsupported("timing")` |
 | an empty edit of more than 0 ticks before an edit with `media_time` above 0, or before a video copy with `S` above 0 | `Unsupported("timing: empty edit with media_time")` |
 | an `sbgp` that is not one whole box of version 0 or 1, whose runs do not fit, or that covers more samples than the track has | `Malformed("sbgp")` |
 
@@ -353,7 +353,7 @@ The checks, in this order; the first that fails is the error:
 
 Every `mp4a` entry (version 0 too) with a direct `chan` is checked last: its channel order must equal the default order of the `esds` `channelConfiguration` (`Unsupported("chan")` if not, if there are two `chan`, if the configuration is 0 or 8 and above, or if the `esds` does not read to it); a `chan` that is not version 0 and 24 + 20n bytes is `Malformed("chan")`; the entry keeps the `chan`. A `chan` in `wave` is `mp4a children`.
 
-Written: `data_reference_index`, channel count and rate of the source, sample size 16, every other
+Written: `data_reference_index` 1, channel count and rate of the source, sample size 16, every other
 fixed field 0, then the source children in order, byte for byte, with `wave` replaced by its
 `esds`. Lost: the version, the compression ID, the packet and frame sizes of version 1 and
 `constLPCMFramesPerAudioPacket` of version 2 (any value), the flags, and the `frma`, `mp4a` and
@@ -362,8 +362,8 @@ terminator of `wave`.
 ### `apac` entries
 
 An `apac` track (Apple Positional Audio Codec, the second audio track of an iPhone spatial audio
-video) is copied like `mp4a`, but its sample entry, children included, is never rewritten, and
-only its version is read. It is copied when the `stsd` version is 0 and the sound description
+video) is copied like `mp4a`, but its sample entry, children included, is never rewritten (but for
+`data_reference_index`), and only its version is read. It is copied when the `stsd` version is 0 and the sound description
 version is 0 or 1 (QuickTime). Another `stsd` version is `Unsupported("apac stsd version")`,
 since the writer writes version 0. A sound description version of 2 or higher, or an entry too
 short to hold one, is `Unsupported("apac version")`. The limit comes from AAC entries kept
@@ -377,7 +377,8 @@ as for `mp4a`. Tested on synthetic files only, not on a camera file.
 ### Copied and rebuilt
 
 The writer copies the entry (a QuickTime `mp4a` written as above), `hdlr`, `sgpd` and, for `meta` and
-`tmcd`, the media header byte for byte, rebuilds `smhd` (audio, with its balance) and `dinf`, writes
+`tmcd`, the media header byte for byte (a size field of 0 in `hdlr` or the media header gets the
+real size; the entry gets `data_reference_index` 1, as the rebuilt `dref` has one entry), rebuilds `smhd` (audio, with its balance) and `dinf`, writes
 `tkhd`, `mdhd` with new durations and the edit.
 A `meta` or `tmcd` track has no `smhd`; the `hdlr` and `dinf` of its `minf` are not copied
 (`dinf` is rebuilt). A copied sample takes any flags

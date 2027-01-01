@@ -198,7 +198,7 @@ struct Group {
 /// of its `stbl` (whole) and the runs of its `sbgp` boxes, its edits and the decode time of its
 /// first sample. The writer writes the headers with new durations, the entry, `hdlr`, media
 /// header and `sgpd` byte for byte (a QuickTime `mp4a` entry of version 1 or 2 as version 0; an
-/// `apac` entry, of version 0 or 1 only, as it is), the
+/// `apac` entry, of version 0 or 1 only, as it is; each entry with `data_reference_index` 1), the
 /// edits, and one `sbgp` per grouping type in each `traf`,
 /// cut from the source runs by sample number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +241,7 @@ impl CopiedTrack {
     /// An `mp4a` entry of QuickTime sound description version 1 or 2 becomes the version 0 entry
     /// with the same `esds` ([`CopiedTrack::entry`]). An `apac` entry (Apple Positional Audio
     /// Codec) of sound description version 0 or 1 in an `stsd` of version 0 is copied byte for
-    /// byte; only its version is read.
+    /// byte; only its version is read. The `data_reference_index` of every copied entry is 1.
     ///
     /// # Errors
     ///
@@ -265,7 +265,7 @@ impl CopiedTrack {
     /// a source edit list other than none, one edit or an empty edit and one edit, all of rate 1
     /// with a last `media_time` of 0 or more, or an edit longer than its media; `"timing"` for an
     /// `mdhd` timescale of 0, an `mvhd` timescale of 0 (with or without an edit list), a decode end
-    /// past `u64` or a decode time below 0.
+    /// past `u64`, a decode time below 0 or a gap or overlap in the decode times.
     /// [`Error::Malformed`]: `"tkhd"`, `"mdhd"` for a header not of version 0 or 1 and its size,
     /// `"mp4a"` or `"apac"` for an entry that is not one whole box, `"smhd"` for an `smhd` that is not one
     /// whole box of 16 bytes, `"sbgp"` for an `sbgp` that is not one
@@ -359,6 +359,15 @@ impl CopiedTrack {
             check_box(b"mp4a", &entry, "mp4a")?;
             entry = mp4a::written(&budget, entry)?;
         }
+        // The written `dref` has one entry. A 64-bit box size moves the field 8 bytes on.
+        let dref = if entry.starts_with(&[0, 0, 0, 1]) {
+            22..24
+        } else {
+            14..16
+        };
+        if let Some(i) = entry.get_mut(dref) {
+            i.copy_from_slice(&[0, 1]);
+        }
         let mut balance = [0; 2];
         let mhd = match header {
             Some(e) if audio => {
@@ -367,14 +376,19 @@ impl CopiedTrack {
                 budget.release(b.len());
                 None
             }
-            Some(e) => Some(read_extent(&mut r, &budget, e)?),
+            Some(e) => {
+                let mut b = read_extent(&mut r, &budget, e)?;
+                real_size(&mut b)?;
+                Some(b)
+            }
             None => None,
         };
         let tkhd = read_extent(&mut r, &budget, track.tkhd)?;
         time_box(b"tkhd", "tkhd", &tkhd, 8, 60)?;
         let mdhd = read_extent(&mut r, &budget, track.mdhd)?;
         time_box(b"mdhd", "mdhd", &mdhd, 4, 4)?;
-        let hdlr = read_extent(&mut r, &budget, track.hdlr)?;
+        let mut hdlr = read_extent(&mut r, &budget, track.hdlr)?;
+        real_size(&mut hdlr)?;
         let mut sgpd = Vec::new();
         let mut groups = Vec::new();
         let moov = track
@@ -405,6 +419,10 @@ impl CopiedTrack {
         for s in track.samples(&mut r, limits, cancel) {
             let s = s?;
             let dts = u64::try_from(s.dts).map_err(|_| TIMING)?;
+            // The writer's decode times are `start` plus the durations: no gap, no overlap.
+            if start.is_some() && dts != end {
+                return Err(TIMING);
+            }
             end = dts.checked_add(u64::from(s.duration)).ok_or(TIMING)?;
             start = start.or(Some(dts));
         }
@@ -426,7 +444,7 @@ impl CopiedTrack {
     }
 
     /// The sample entry the copy carries, one whole box: the source bytes, or the version 0 entry
-    /// written for a QuickTime `mp4a` of version 1 or 2.
+    /// written for a QuickTime `mp4a` of version 1 or 2, with `data_reference_index` 1.
     pub fn entry(&self) -> &[u8] {
         &self.entry
     }
@@ -529,7 +547,10 @@ fn parse_sbgp(budget: &Budget<'_>, b: &[u8], samples: u64) -> Result<Group, Erro
             return Err(Error::Unsupported("group index"));
         }
         total = total.checked_add(u64::from(count)).ok_or(BAD)?;
-        runs.push((count, index));
+        // A run of no sample says nothing, and every `cut` would read it again.
+        if count > 0 {
+            runs.push((count, index));
+        }
     }
     if total > samples {
         return Err(BAD);
@@ -641,6 +662,9 @@ impl RawHead {
             trefs.push((t.id, tref));
         }
         free(&budget, &mut ids);
+        // By track id for the lookups; the ids of a `Movie` are unique.
+        traks.sort_unstable_by_key(|t| t.0);
+        trefs.sort_unstable_by_key(|t| t.0);
         Ok(Self {
             top,
             moov,
@@ -651,18 +675,16 @@ impl RawHead {
 
     /// The `trak` children of source track `id`; empty for none.
     fn trak(&self, id: u32) -> &[u8] {
-        self.traks
-            .iter()
-            .find(|(i, _)| *i == id)
+        let i = self.traks.binary_search_by_key(&id, |t| t.0).ok();
+        i.and_then(|i| self.traks.get(i))
             .map(|(_, b)| b.as_slice())
             .unwrap_or_default()
     }
 
     /// The `tref` box of source track `id`; empty for none.
     fn tref(&self, id: u32) -> &[u8] {
-        self.trefs
-            .iter()
-            .find(|(i, _)| *i == id)
+        let i = self.trefs.binary_search_by_key(&id, |t| t.0).ok();
+        i.and_then(|i| self.trefs.get(i))
             .map(|(_, b)| b.as_slice())
             .unwrap_or_default()
     }
@@ -735,16 +757,22 @@ fn raw_level<R: Read + Seek>(
         out.resize(end, 0);
         let b = out.get_mut(start..).ok_or_else(too_big)?;
         read_at(r, e.offset, b)?;
-        // A size of 0 (to the end of the parent) holds only where the box was last: write its
-        // real size.
-        if let Some(s) = b.first_chunk_mut::<4>().filter(|s| **s == [0; 4]) {
-            *s = u32::try_from(e.length)
-                .map_err(|_| Error::Unsupported("box size"))?
-                .to_be_bytes();
-        }
+        real_size(b)?;
     }
     budget.release(n.saturating_mul(size_of::<Extent>()));
     Ok(out)
+}
+
+/// A size of 0 (to the end of the parent) in the whole box `b` holds only where the box was
+/// last: writes its real size.
+fn real_size(b: &mut [u8]) -> Result<(), Error> {
+    let len = b.len();
+    if let Some(s) = b.first_chunk_mut::<4>().filter(|s| **s == [0; 4]) {
+        *s = u32::try_from(len)
+            .map_err(|_| Error::Unsupported("box size"))?
+            .to_be_bytes();
+    }
+    Ok(())
 }
 
 /// A QuickTime track aperture (`tapt`) of the source video track, for [`Av1Track::tapt`]: its
@@ -1315,6 +1343,11 @@ impl Audio<'_> {
             .ok_or(Error::Unsupported("fragment size"))
     }
 
+    /// The most bytes of the `traf` of `n` samples.
+    fn traf_bound(&self, n: usize) -> Result<u64, Error> {
+        audio_traf_len(n, self.sbgp_bound(n)?)
+    }
+
     /// The exact bytes of the `sbgp` boxes of the open fragment.
     fn sbgp_len(&self) -> Result<u64, Error> {
         let n = u64::try_from(self.recs.len()).map_err(|_| too_big())?;
@@ -1416,6 +1449,11 @@ pub struct MovieWriter<'a, W> {
     refs: Vec<(u32, u32)>,
     rates: Rates,
     audio: Vec<Audio<'a>>,
+    /// (track id, position in `audio`), sorted.
+    audio_ids: Vec<(u32, usize)>,
+    /// The sum of [`Audio::traf_bound`] and of the sample bytes of the open fragment.
+    audio_trafs: u64,
+    audio_bytes: u64,
     /// A `traf` with an `sbgp` was written: the head gets `FTYP_GROUPS`.
     groups_written: bool,
     spent: bool,
@@ -1477,8 +1515,17 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             return Err(TIMING);
         }
         let mut audio: Vec<Audio<'a>> = budget.vec(spec.audio.len())?;
+        let mut audio_ids: Vec<(u32, usize)> = budget.vec(spec.audio.len())?;
+        audio_ids.extend(spec.audio.iter().enumerate().map(|(k, t)| (t.id, k)));
+        audio_ids.sort_unstable();
+        if audio_ids
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if a.0 == b.0))
+        {
+            return Err(Error::Malformed("track id"));
+        }
         for t in spec.audio {
-            if t.id == track_id || audio.iter().any(|a| a.t.id == t.id) {
+            if t.id == track_id {
                 return Err(Error::Malformed("track id"));
             }
             let ts = be32(time_box(b"mdhd", "mdhd", &t.mdhd, 4, 4)?.mid);
@@ -1526,6 +1573,9 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             refs: Vec::new(),
             rates: Rates::default(),
             audio,
+            audio_ids,
+            audio_trafs: 0,
+            audio_bytes: 0,
             groups_written: false,
             spent: false,
         })
@@ -1607,9 +1657,11 @@ impl<'a, W: Write> MovieWriter<'a, W> {
 
     fn push_audio(&mut self, track_id: u32, s: WriteSample, data: &[u8]) -> Result<(), Error> {
         let k = self
-            .audio
-            .iter()
-            .position(|a| a.t.id == track_id)
+            .audio_ids
+            .binary_search_by_key(&track_id, |e| e.0)
+            .ok()
+            .and_then(|i| self.audio_ids.get(i))
+            .map(|e| e.1)
             .ok_or(Error::Malformed("track id"))?;
         if data.is_empty() {
             return Err(Error::Malformed("sample"));
@@ -1618,7 +1670,7 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             return Err(Error::Unsupported("composition offset"));
         }
         let len = u64::try_from(data.len()).map_err(|_| too_big())?;
-        self.check_size(0, Some(k), len)?;
+        let trafs = self.check_size(0, Some(k), len)?;
         let size = u32::try_from(data.len()).map_err(|_| Error::Unsupported("fragment size"))?;
         let a = self.audio.get_mut(k).ok_or(Error::Malformed("track id"))?;
         let next = a
@@ -1635,29 +1687,29 @@ impl<'a, W: Write> MovieWriter<'a, W> {
         });
         a.data.extend_from_slice(data);
         a.next_dts = next;
+        self.audio_trafs = trafs;
+        self.audio_bytes = self.audio_bytes.saturating_add(len);
         Ok(())
     }
 
     /// Checks that the open fragment with `video` more video samples, one more sample of audio
     /// track `audio` (an index) and `len` more bytes stays under 2^31 bytes, each `sbgp` counted
-    /// at its largest.
-    fn check_size(&self, video: usize, audio: Option<usize>, len: u64) -> Result<(), Error> {
-        let mut trafs: u64 = 0;
-        let mut data = u64::try_from(self.data.len())
-            .ok()
-            .and_then(|n| n.checked_add(len))
-            .ok_or_else(too_big)?;
-        for (i, a) in self.audio.iter().enumerate() {
-            let n = a.recs.len().saturating_add(usize::from(audio == Some(i)));
+    /// at its largest. Returns the audio `traf` bound with that sample.
+    fn check_size(&self, video: usize, audio: Option<usize>, len: u64) -> Result<u64, Error> {
+        let mut trafs = self.audio_trafs;
+        if let Some(a) = audio.and_then(|k| self.audio.get(k)) {
+            let n = a.recs.len();
             trafs = trafs
-                .checked_add(audio_traf_len(n, a.sbgp_bound(n)?)?)
-                .ok_or_else(too_big)?;
-            data = u64::try_from(a.data.len())
-                .ok()
-                .and_then(|n| n.checked_add(data))
+                .checked_sub(a.traf_bound(n)?)
+                .and_then(|t| t.checked_add(a.traf_bound(n.saturating_add(1)).ok()?))
                 .ok_or_else(too_big)?;
         }
-        fragment_size(self.recs.len().saturating_add(video), trafs, data).map(|_| ())
+        let data = u64::try_from(self.data.len())
+            .ok()
+            .and_then(|n| n.checked_add(len))
+            .and_then(|n| n.checked_add(self.audio_bytes))
+            .ok_or_else(too_big)?;
+        fragment_size(self.recs.len().saturating_add(video), trafs, data).map(|_| trafs)
     }
 
     /// Writes the open fragment to the body sink: `moof` (`mfhd`, the video `traf` with `tfhd`,
@@ -1797,6 +1849,8 @@ impl<'a, W: Write> MovieWriter<'a, W> {
             free(&self.budget, &mut a.data);
             a.frag_dts = a.next_dts;
         }
+        self.audio_trafs = 0;
+        self.audio_bytes = 0;
         self.frag_dts = self.next_dts;
         self.frag_duration = 0;
         Ok(())

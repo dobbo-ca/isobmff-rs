@@ -4,6 +4,7 @@ mod common;
 
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use common::*;
 use isobmff::{Error, Heif, Limit, Limits};
@@ -302,4 +303,76 @@ fn many_brands_are_charged_to_max_alloc() {
         ..Limits::default()
     };
     assert!(isobmff::parse(&file, &fits, &c).is_ok());
+}
+
+/// `image()` of every top-level image of `file`, stopped after a second: well under that, also in
+/// a debug build, when the walk costs the graph once.
+fn walk_is_fast(file: &[u8], images: usize) {
+    let c = AtomicBool::new(false);
+    let h = isobmff::parse(file, &Limits::default(), &c).unwrap();
+    let ids = h.top_level_images();
+    assert_eq!(ids.len(), images);
+    let t = Instant::now();
+    for (k, &id) in ids.iter().enumerate() {
+        assert!(h.image(id).is_ok(), "image {id}");
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "{} bytes: {} of {images} images took {:?}",
+            file.len(),
+            k + 1,
+            t.elapsed()
+        );
+    }
+}
+
+/// 500 images that list one `rref` of 25 000 (supported) types 255 times each.
+#[test]
+fn a_shared_rref_is_not_read_per_association() {
+    let mut s = Spec::new(b"heic");
+    let types = b"prem".repeat(25_000);
+    let rref = s.prop(fbx(
+        b"rref",
+        0,
+        0,
+        &cat(&[&25_000u32.to_be_bytes(), &types]),
+    ));
+    for id in 1..=500 {
+        s.item(id, b"jpeg").assoc(&[rref; 255]);
+    }
+    walk_is_fast(&s.build(), 500);
+}
+
+/// 4 000 images share one Apple gain map, which one XMP item describes in 40 000 `cdsc` boxes.
+#[test]
+fn a_shared_apple_gain_map_is_not_read_per_image() {
+    let n = 4_000;
+    let (gm, xmp) = (n + 1, n + 2);
+    let mut s = Spec::new(b"heic");
+    let aux = s.prop(auxc("urn:com:apple:photo:2020:aux:hdrgainmap"));
+    for id in 1..=n {
+        s.item(id, b"jpeg");
+    }
+    s.item(gm, b"jpeg").assoc(&[aux]);
+    s.item(xmp, b"mime").mime("application/rdf+xml");
+    s.link(b"auxl", gm, &(1..=n).collect::<Vec<_>>());
+    for _ in 0..40_000 {
+        s.link(b"cdsc", xmp, &[gm]);
+    }
+    walk_is_fast(&s.build(), n as usize);
+}
+
+/// 20 000 images are `dimg` inputs of one `tmap`, after 100 000 other references of it.
+#[test]
+fn a_shared_tmap_is_not_read_per_image() {
+    let n = 20_000;
+    let mut s = Spec::new(b"heic");
+    for id in 1..=n {
+        s.item(id, b"jpeg");
+    }
+    s.item(n + 1, b"tmap").data(&tmap_payload());
+    for _ in 0..100_000 {
+        s.link(b"skip", n + 1, &[]);
+    }
+    s.link(b"dimg", n + 1, &(1..=n).collect::<Vec<_>>());
+    walk_is_fast(&s.build(), n as usize);
 }
